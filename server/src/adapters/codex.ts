@@ -12,41 +12,73 @@ function unwrapNestedErrorMessage(raw: string): string {
   }
 }
 
-/**
- * If ~/.codex/config.toml sets a default model that is not in ~/.codex/models_cache.json
- * (e.g. a model unavailable on the signed-in ChatGPT account), pick the best cached model slug.
- */
-export function resolveCodexFallbackModel(): string | undefined {
+const MODEL_UNSUPPORTED_RE =
+  /model_not_found|model_not_in_accessible_catalog|not supported when using Codex/i;
+
+const rejectedCodexModels = new Set<string>();
+let verifiedCodexFallbackModel: string | undefined;
+
+function readConfiguredCodexModel(): string | undefined {
   const home = process.env.HOME;
   if (!home) return undefined;
   const configPath = join(home, '.codex', 'config.toml');
-  const cachePath = join(home, '.codex', 'models_cache.json');
-  if (!existsSync(configPath) || !existsSync(cachePath)) return undefined;
-
+  if (!existsSync(configPath)) return undefined;
   try {
     const configRaw = readFileSync(configPath, 'utf8');
     const match = configRaw.match(/^\s*model\s*=\s*"([^"]+)"/m);
-    const configuredModel = match?.[1]?.trim();
-    if (!configuredModel) return undefined;
-
-    const cache = JSON.parse(readFileSync(cachePath, 'utf8')) as {
-      models?: Array<{ slug?: string }>;
-    };
-    const slugs = (cache.models ?? [])
-      .map((m) => m.slug)
-      .filter((s): s is string => typeof s === 'string' && s.length > 0);
-
-    if (slugs.length === 0 || slugs.includes(configuredModel)) {
-      return undefined;
-    }
-
-    // Prefer primary coding/chat models over reserve/auto-review helper slugs
-    const preferred =
-      slugs.find((s) => !s.includes('reserve') && !s.includes('auto-review')) ?? slugs[0];
-    return preferred;
+    return match?.[1]?.trim() || undefined;
   } catch {
     return undefined;
   }
+}
+
+function listCodexFallbackCandidates(excludeModel?: string): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (slug?: string) => {
+    if (!slug) return;
+    if (slug === excludeModel) return;
+    if (rejectedCodexModels.has(slug)) return;
+    if (slug.includes('reserve') || slug.includes('auto-review')) return;
+    if (!candidates.includes(slug)) candidates.push(slug);
+  };
+
+  // Prefer verified working fallback first, then known ChatGPT-accessible 5.6 series
+  pushUnique(verifiedCodexFallbackModel);
+  pushUnique('gpt-5.6-sol');
+  pushUnique('gpt-5.6-terra');
+  pushUnique('gpt-5.6-luna');
+
+  const home = process.env.HOME;
+  if (home) {
+    const cachePath = join(home, '.codex', 'models_cache.json');
+    if (existsSync(cachePath)) {
+      try {
+        const cache = JSON.parse(readFileSync(cachePath, 'utf8')) as {
+          models?: Array<{ slug?: string }>;
+        };
+        for (const m of cache.models ?? []) {
+          if (typeof m.slug === 'string') {
+            pushUnique(m.slug);
+          }
+        }
+      } catch {
+        // Ignore cache read issues
+      }
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Resolve model for codex invocation if the configured default was already rejected
+ * or is absent from models_cache.json.
+ */
+export function resolveCodexFallbackModel(): string | undefined {
+  const configuredModel = readConfiguredCodexModel();
+  if (configuredModel && rejectedCodexModels.has(configuredModel)) {
+    return verifiedCodexFallbackModel ?? listCodexFallbackCandidates(configuredModel)[0];
+  }
+  return undefined;
 }
 
 function emitIncrementalMapText(
@@ -257,7 +289,71 @@ export const codexAdapter: CliAdapter = {
     };
   },
   parseLine: parseCodexLine,
-  run(opts: CliRunOptions) {
-    return runJsonlCliAdapter(this, opts);
+  async run(opts: CliRunOptions) {
+    const configuredDefault = readConfiguredCodexModel();
+    const initialModel = opts.model?.trim() || resolveCodexFallbackModel();
+    let attemptError = '';
+
+    const runAttempt = (modelOverride: string | undefined, suppressUnsupportedError: boolean) => {
+      attemptError = '';
+      if (modelOverride) {
+        opts.onEvent({ type: 'init', model: modelOverride });
+      }
+      return runJsonlCliAdapter(this, {
+        ...opts,
+        model: modelOverride,
+        onEvent: (ev) => {
+          if (ev.type === 'error') {
+            attemptError = ev.message;
+            if (suppressUnsupportedError && MODEL_UNSUPPORTED_RE.test(ev.message)) {
+              return;
+            }
+          }
+          opts.onEvent(ev);
+        },
+      });
+    };
+
+    const first = await runAttempt(initialModel, !opts.model?.trim());
+    if (
+      first.aborted ||
+      first.content.trim().length > 0 ||
+      !MODEL_UNSUPPORTED_RE.test(attemptError || first.stderr)
+    ) {
+      if (!first.aborted && first.content.trim().length > 0 && initialModel) {
+        verifiedCodexFallbackModel = initialModel;
+      }
+      return first;
+    }
+
+    // Mark rejected model and transparently retry with the best accessible fallback
+    const rejectedName = initialModel || configuredDefault;
+    if (rejectedName) {
+      rejectedCodexModels.add(rejectedName);
+    }
+
+    const candidates = listCodexFallbackCandidates(rejectedName).slice(0, 3);
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      const isLast = i === candidates.length - 1;
+      const retry = await runAttempt(candidate, !isLast);
+      if (retry.aborted || retry.content.trim().length > 0) {
+        if (!retry.aborted && retry.content.trim().length > 0) {
+          verifiedCodexFallbackModel = candidate;
+        }
+        return retry;
+      }
+      if (MODEL_UNSUPPORTED_RE.test(attemptError || retry.stderr)) {
+        rejectedCodexModels.add(candidate);
+      } else {
+        return retry;
+      }
+    }
+
+    // Surface original error if all fallbacks also failed
+    if (attemptError) {
+      opts.onEvent({ type: 'error', message: attemptError });
+    }
+    return first;
   },
 };

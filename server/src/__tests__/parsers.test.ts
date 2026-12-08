@@ -177,6 +177,7 @@ describe('Gemini / AGY stream-json parser', () => {
       binaryPath: '/Users/test/.local/bin/agy',
       onEvent: () => {},
     });
+    expect(inv.args).toContain('--sandbox');
     expect(inv.args).toContain('--output-format');
     expect(inv.args).toContain('stream-json');
     expect(inv.args).toContain('--mode');

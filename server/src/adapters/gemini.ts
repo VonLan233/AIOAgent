@@ -307,7 +307,9 @@ export const geminiAdapter: CliAdapter = {
     }
 
     // Default: Official Google Antigravity CLI (`agy`)
+    // `--sandbox` allows read-only workspace inspection commands to auto-run cleanly in headless `-p` mode
     const args: string[] = [
+      '--sandbox',
       '--output-format',
       'stream-json',
       '--mode',
