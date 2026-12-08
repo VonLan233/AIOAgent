@@ -2,6 +2,10 @@ import { AGENT_CATALOG, type AgentId, type PipelineRun, type Room, type RoomMess
 
 const MENTION_REGEX = /@(claude|codex|gemini|agy|all)\b/gi;
 
+export function hasAllMention(input: string): boolean {
+  return /@all\b/i.test(input);
+}
+
 export function parseMentions(input: string, enabledParticipants: AgentId[]): AgentId[] {
   const matches = input.matchAll(MENTION_REGEX);
   const found: AgentId[] = [];
@@ -65,7 +69,7 @@ export function buildRoundtableSystemPrompt(agentId: AgentId, room: Room, phase:
     return `${base}\n\n【本轮阶段：第 2 轮 · 交叉互评】\n请认真阅读其他模型在第 1 轮的观点：\n1. 明确指出你赞同的亮点；\n2. 尖锐指出你发现的盲区、错误假设或更好的替代方案；\n3. 更新或坚持你的最终立场。`;
   }
   if (phase === 'synthesis') {
-    return `${base}\n\n【本轮阶段：第 3 轮 · 主持人共识汇总】\n你作为本轮圆桌主持人，请客观综合所有模型（包括你自己）的讨论，按以下结构输出最终决策简报：\n1. **核心共识**（大家一致认可的结论）\n2. **关键分歧与权衡**（尚未完全统一的点及取舍建议）\n3. **推荐执行方案与分工建议**（可直接转入分工流水线执行的步骤）`;
+    return `${base}\n\n【本轮阶段：主持人最终综合方案】\n你作为本轮圆桌主持人，请深度参考并融合所有参与模型（Claude / Codex / Gemini 中已发言的全部成员）的方案，取长补短，输出一份**唯一、完整、可直接落地的最终方案**，严格按以下结构组织：\n1. **各家亮点吸收**（明确说明分别采纳了哪几个模型的哪些核心建议）\n2. **最终统一方案**（直接输出融合后的完整设计与关键规范，不要停留在泛泛总结）\n3. **关键分歧与取舍理由**（说明各模型意见不同之处你最终采纳了哪种及原因）\n4. **可执行分工与落地步骤**（按步骤写清谁做什么，便于一键转入分工流水线执行）`;
   }
   return base;
 }
@@ -93,16 +97,25 @@ export function buildCritiquePrompt(
 export function buildSynthesisPrompt(
   userPrompt: string,
   round1Responses: Array<{ agentId: AgentId; content: string }>,
-  round2Responses: Array<{ agentId: AgentId; content: string }>
+  round2Responses: Array<{ agentId: AgentId; content: string }> = []
 ): string {
   const r1 = round1Responses
-    .map((r) => `### ${AGENT_CATALOG[r.agentId].name}（第 1 轮）\n${r.content}`)
-    .join('\n\n');
-  const r2 = round2Responses
-    .map((r) => `### ${AGENT_CATALOG[r.agentId].name}（第 2 轮互评）\n${r.content}`)
+    .map((r) => `### ${AGENT_CATALOG[r.agentId].name}（初始方案）\n${r.content}`)
     .join('\n\n');
 
-  return `【原始讨论议题】\n${userPrompt}\n\n【第 1 轮各模型独立观点】\n${r1}\n\n【第 2 轮交叉互评】\n${r2}\n\n请作为主持人输出最终圆桌共识汇总与可执行分工方案。`;
+  const sections = [`【原始讨论议题】\n${userPrompt}`, `【各模型独立方案】\n${r1}`];
+
+  if (round2Responses.length > 0) {
+    const r2 = round2Responses
+      .map((r) => `### ${AGENT_CATALOG[r.agentId].name}（交叉互评）\n${r.content}`)
+      .join('\n\n');
+    sections.push(`【交叉互评与补充】\n${r2}`);
+  }
+
+  sections.push(
+    '请作为主持人综合参考以上所有模型的方案，输出一份融合各家优势、可直接落地的最终统一方案与分工计划。'
+  );
+  return sections.join('\n\n');
 }
 
 export function buildPipelineStepPrompt(

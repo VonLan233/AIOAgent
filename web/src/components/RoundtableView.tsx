@@ -26,6 +26,7 @@ interface RoundtableViewProps {
   phaseLabel?: string;
   onUpdateRoundtable: (patch: Partial<RoundtableSettings>) => void;
   onSend: (text: string) => Promise<void>;
+  onSynthesize: () => Promise<void>;
   onAbort: () => Promise<void>;
   onClear: () => Promise<void>;
   onOpenHealth: () => void;
@@ -41,6 +42,7 @@ export function RoundtableView({
   phaseLabel,
   onUpdateRoundtable,
   onSend,
+  onSynthesize,
   onAbort,
   onClear,
   onOpenHealth,
@@ -167,21 +169,36 @@ export function RoundtableView({
                 className="rounded-lg border border-slate-800 bg-[#0b0e15] px-2 py-1 text-[11px] text-slate-300 focus:border-indigo-500 focus:outline-none"
                 title="圆桌轮次"
               >
-                <option value={2}>2 轮（立场 → 互评）</option>
-                <option value={3}>3 轮（立场 → 互评 → 共识）</option>
+                <option value={2}>2 轮（独立方案 → 主持人综合）</option>
+                <option value={3}>3 轮（立场 → 互评 → 主持人综合）</option>
               </select>
 
               <select
                 value={room.roundtable.moderator}
                 onChange={(e) => onUpdateRoundtable({ moderator: e.target.value as AgentId })}
                 className="rounded-lg border border-slate-800 bg-[#0b0e15] px-2 py-1 text-[11px] text-slate-300 focus:border-indigo-500 focus:outline-none"
-                title="最终共识总结主持人"
+                title="最终综合方案主持人"
               >
                 <option value="claude">主持人：Claude</option>
                 <option value="codex">主持人：Codex</option>
                 <option value="gemini">主持人：Gemini</option>
               </select>
             </>
+          )}
+
+          {room.messages.some(
+            (m) => m.sender !== 'user' && m.sender !== 'system' && m.status === 'done' && m.content.trim()
+          ) && (
+            <button
+              type="button"
+              onClick={() => void onSynthesize()}
+              disabled={running}
+              className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
+              title="让当前主持人综合参考最新一轮所有模型的回复，输出一份统一方案"
+            >
+              <Sparkles className="h-3 w-3" />
+              主持人综合方案
+            </button>
           )}
 
           {room.messages.length > 0 && (

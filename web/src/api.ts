@@ -69,6 +69,12 @@ export const api = {
       body: JSON.stringify({ text, modeOverride }),
     }),
 
+  synthesizeRoundtable: (roomId: string) =>
+    request<{ accepted: boolean }>(`/api/rooms/${roomId}/roundtable/synthesize`, {
+      method: 'POST',
+      body: '{}',
+    }),
+
   abortRoom: (roomId: string) =>
     request<{ aborted: boolean }>(`/api/rooms/${roomId}/abort`, { method: 'POST', body: '{}' }),
 

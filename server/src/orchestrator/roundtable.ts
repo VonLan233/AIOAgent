@@ -14,6 +14,7 @@ import {
   buildDirectOrPositionPrompt,
   buildRoundtableSystemPrompt,
   buildSynthesisPrompt,
+  hasAllMention,
   parseMentions,
 } from './context.js';
 
@@ -248,11 +249,17 @@ export class RoundtableEngine {
     const readyIds = new Set(healthList.filter((h) => h.installed).map((h) => h.id));
 
     const mentions = parseMentions(text, room.roundtable.participants);
+    const isAll = hasAllMention(text);
     const mode = overrideMode ?? room.roundtable.mode;
 
     try {
-      // Case 1: Explicit @mention routing
-      if (mentions.length > 0) {
+      // Case 1: Explicit subset @mention (e.g. `@claude ...` or `@claude @codex ...`, NOT `@all`)
+      const isSubsetMention =
+        mentions.length > 0 &&
+        !isAll &&
+        mentions.length < room.roundtable.participants.length;
+
+      if (isSubsetMention) {
         this.broadcast({
           type: 'run:status',
           roomId: room.id,
@@ -277,14 +284,15 @@ export class RoundtableEngine {
         return;
       }
 
-      // Case 2: All active participants
-      const activeParticipants = room.roundtable.participants.filter((id) => readyIds.has(id));
-      const missingParticipants = room.roundtable.participants.filter((id) => !readyIds.has(id));
+      // Case 2: Full Roundtable (no mention, `@all`, or all participants mentioned)
+      const targetPool = mentions.length > 0 ? mentions : room.roundtable.participants;
+      const activeParticipants = targetPool.filter((id) => readyIds.has(id));
+      const missingParticipants = targetPool.filter((id) => !readyIds.has(id));
 
       if (activeParticipants.length === 0) {
         this.postSystemNote(
           room,
-          `当前选中的参与模型（${room.roundtable.participants.join(', ')}）均未在本机检测到官方 CLI，请先在右上角「CLI 状态」中检查安装与登录状态。`
+          `当前选中的参与模型（${targetPool.join(', ')}）均未在本机检测到官方 CLI，请先在左下角「本地官方 CLI 状态」中检查安装与登录状态。`
         );
         return;
       }
@@ -321,12 +329,14 @@ export class RoundtableEngine {
         return;
       }
 
-      // Multi-round Debate: Round 1 (Independent Positions)
+      // Multi-round Roundtable:
+      // - rounds === 2: Round 1 (Independent Proposals) -> Moderator Unified Synthesis
+      // - rounds >= 3: Round 1 (Independent Proposals) -> Round 2 (Cross-critique) -> Round 3 (Moderator Unified Synthesis)
       this.broadcast({
         type: 'run:status',
         roomId: room.id,
         running: true,
-        phaseLabel: '第 1 轮 / 独立立场陈述',
+        phaseLabel: '第 1 轮 / 各模型独立方案',
       });
       const r1Prompt = buildDirectOrPositionPrompt(text, priorHistory);
       const r1Messages = await Promise.all(
@@ -352,45 +362,49 @@ export class RoundtableEngine {
 
       if (r1Success.length === 0) return;
 
-      // Round 2: Cross-critique
-      this.broadcast({
-        type: 'run:status',
-        roomId: room.id,
-        running: true,
-        phaseLabel: '第 2 轮 / 交叉互评与挑战',
-      });
+      let r2Success: Array<{ agentId: AgentId; content: string }> = [];
 
-      const r2Messages = await Promise.all(
-        activeParticipants.map((agentId) =>
-          this.executeAgentTurn({
-            room,
-            agentId,
-            prompt: buildCritiquePrompt(text, agentId, r1Success),
-            systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'critique'),
-            roleTag: '第 2 轮 · 交叉互评',
-            roundNumber: 2,
-            roundPhase: 'critique',
-            signal,
-          })
-        )
-      );
+      if (room.roundtable.rounds >= 3) {
+        this.broadcast({
+          type: 'run:status',
+          roomId: room.id,
+          running: true,
+          phaseLabel: '第 2 轮 / 交叉互评与挑战',
+        });
 
-      if (signal.aborted || room.roundtable.rounds < 3) return;
+        const r2Messages = await Promise.all(
+          activeParticipants.map((agentId) =>
+            this.executeAgentTurn({
+              room,
+              agentId,
+              prompt: buildCritiquePrompt(text, agentId, r1Success),
+              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'critique'),
+              roleTag: '第 2 轮 · 交叉互评',
+              roundNumber: 2,
+              roundPhase: 'critique',
+              signal,
+            })
+          )
+        );
 
-      const r2Success = r2Messages
-        .filter((m) => m.status === 'done' && m.content.trim().length > 0)
-        .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+        if (signal.aborted) return;
 
-      // Round 3: Moderator synthesis
+        r2Success = r2Messages
+          .filter((m) => m.status === 'done' && m.content.trim().length > 0)
+          .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+      }
+
+      // Final step: Moderator synthesizes all models' perspectives into one unified plan
       const moderator = readyIds.has(room.roundtable.moderator)
         ? room.roundtable.moderator
         : activeParticipants[0];
+      const finalRoundNum = room.roundtable.rounds >= 3 ? 3 : 2;
 
       this.broadcast({
         type: 'run:status',
         roomId: room.id,
         running: true,
-        phaseLabel: `第 3 轮 / ${AGENT_CATALOG[moderator].name} 汇总共识`,
+        phaseLabel: `第 ${finalRoundNum} 轮 / 主持人 ${AGENT_CATALOG[moderator].name} 综合三家方案`,
       });
 
       await this.executeAgentTurn({
@@ -398,8 +412,85 @@ export class RoundtableEngine {
         agentId: moderator,
         prompt: buildSynthesisPrompt(text, r1Success, r2Success),
         systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
-        roleTag: '第 3 轮 · 主持人共识汇总',
-        roundNumber: 3,
+        roleTag: `第 ${finalRoundNum} 轮 · 主持人综合方案`,
+        roundNumber: finalRoundNum,
+        roundPhase: 'synthesis',
+        signal,
+      });
+    } finally {
+      this.runs.clear(room.id, controller);
+      this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+    }
+  }
+
+  /**
+   * Manually trigger the Moderator to synthesize all agent replies since the latest user prompt.
+   */
+  async synthesizeLatest(roomId: string): Promise<void> {
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new Error(`找不到协作室 ${roomId}`);
+
+    let lastUserIdx = -1;
+    for (let i = room.messages.length - 1; i >= 0; i--) {
+      if (room.messages[i].sender === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx === -1) {
+      throw new Error('当前还没有可汇总的讨论记录');
+    }
+
+    const userPrompt = room.messages[lastUserIdx].content;
+    const repliesAfterUser = room.messages
+      .slice(lastUserIdx + 1)
+      .filter(
+        (m) =>
+          m.sender !== 'user' &&
+          m.sender !== 'system' &&
+          m.roundPhase !== 'synthesis' &&
+          m.status === 'done' &&
+          m.content.trim().length > 0
+      );
+
+    if (repliesAfterUser.length === 0) {
+      throw new Error('最新议题下暂无有效的模型回复可供汇总');
+    }
+
+    const r1 = repliesAfterUser
+      .filter((m) => m.roundPhase !== 'critique')
+      .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+    const r2 = repliesAfterUser
+      .filter((m) => m.roundPhase === 'critique')
+      .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+
+    const healthList = await this.registry.checkAll(this.store.getCliSettings());
+    const readyIds = new Set(healthList.filter((h) => h.installed).map((h) => h.id));
+    const moderator = readyIds.has(room.roundtable.moderator)
+      ? room.roundtable.moderator
+      : Array.from(readyIds)[0];
+
+    if (!moderator) {
+      throw new Error('没有可用的主持人 CLI');
+    }
+
+    const controller = this.runs.create(room.id);
+    const signal = controller.signal;
+
+    try {
+      this.broadcast({
+        type: 'run:status',
+        roomId: room.id,
+        running: true,
+        phaseLabel: `主持人 ${AGENT_CATALOG[moderator].name} 正在综合各方方案…`,
+      });
+
+      await this.executeAgentTurn({
+        room,
+        agentId: moderator,
+        prompt: buildSynthesisPrompt(userPrompt, r1.length > 0 ? r1 : r2, r1.length > 0 ? r2 : []),
+        systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
+        roleTag: '主持人综合方案',
         roundPhase: 'synthesis',
         signal,
       });

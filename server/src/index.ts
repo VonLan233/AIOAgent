@@ -205,6 +205,22 @@ async function main() {
     return { accepted: true };
   });
 
+  // Trigger Moderator synthesis on latest roundtable replies
+  app.post<{ Params: { id: string } }>('/api/rooms/:id/roundtable/synthesize', async (req, reply) => {
+    const room = store.getRoom(req.params.id);
+    if (!room) return reply.code(404).send({ error: 'Room not found' });
+
+    void roundtableEngine.synthesizeLatest(room.id).catch((err) => {
+      broadcast({
+        type: 'error',
+        roomId: room.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+
+    return { accepted: true };
+  });
+
   // Abort active roundtable or pipeline run
   app.post<{ Params: { id: string } }>('/api/rooms/:id/abort', async (req) => {
     const aborted = runManager.abort(req.params.id);

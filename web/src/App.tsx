@@ -394,6 +394,9 @@ export function App() {
                 onSend={async (text) => {
                   await api.sendRoundtable(activeRoom.id, text);
                 }}
+                onSynthesize={async () => {
+                  await api.synthesizeRoundtable(activeRoom.id);
+                }}
                 onAbort={async () => {
                   await api.abortRoom(activeRoom.id);
                 }}

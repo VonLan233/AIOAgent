@@ -180,11 +180,11 @@ describe('Gemini / AGY stream-json parser', () => {
     expect(inv.args).toContain('--sandbox');
     expect(inv.args).toContain('--output-format');
     expect(inv.args).toContain('stream-json');
-    expect(inv.args).toContain('--mode');
-    expect(inv.args).toContain('plan');
+    expect(inv.args).not.toContain('--mode');
     expect(inv.args).not.toContain('--disable-slash-commands');
     expect(inv.args.at(-2)).toBe('-p');
     expect(inv.args.at(-1)).toContain('research architecture');
+    expect(inv.args.at(-1)).toContain('只读安全约束');
     expect(inv.stdin).toBe('');
   });
 
@@ -230,6 +230,6 @@ describe('Gemini / AGY stream-json parser', () => {
     expect(inv.args).toContain('--output-format');
     expect(inv.args).toContain('stream-json');
     expect(inv.args).toContain('-p');
-    expect(inv.stdin).toBe('research');
+    expect(inv.stdin).toContain('research');
   });
 });

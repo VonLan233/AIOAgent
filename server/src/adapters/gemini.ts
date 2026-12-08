@@ -271,6 +271,11 @@ export function parseGeminiLine(line: string, state: ParserState): CliStreamEven
             ? obj.error
             : `CLI 返回异常状态：${statusStr}`;
       events.push({ type: 'error', message: errText });
+    } else if (!finalResponse && !state.hasEmittedAnyText && Array.isArray(payload.denied_actions) && payload.denied_actions.length > 0) {
+      events.push({
+        type: 'error',
+        message: 'AGY 在无头模式下触发了未授权操作并中止了回答，请检查沙箱或权限设置。',
+      });
     }
     return events;
   }
@@ -286,9 +291,13 @@ function isLegacyGeminiBinary(binaryPath: string): boolean {
 export const geminiAdapter: CliAdapter = {
   id: 'gemini',
   buildInvocation(opts: CliRunOptions) {
+    const readOnlyGuard =
+      opts.accessMode === 'read-only'
+        ? '\n[只读安全约束] 当前为只读讨论模式，仅允许读取/检索文件，严禁修改或写入任何文件。'
+        : '';
     const fullPrompt = opts.systemPrompt?.trim()
-      ? `[系统角色与约束]\n${opts.systemPrompt.trim()}\n\n[任务与上下文]\n${opts.prompt}`
-      : opts.prompt;
+      ? `[系统角色与约束]\n${opts.systemPrompt.trim()}${readOnlyGuard}\n\n[任务与上下文]\n${opts.prompt}`
+      : `${opts.prompt}${readOnlyGuard}`;
 
     // Fallback when user explicitly points to `@google/gemini-cli` (`gemini`)
     if (isLegacyGeminiBinary(opts.binaryPath)) {
@@ -307,14 +316,13 @@ export const geminiAdapter: CliAdapter = {
     }
 
     // Default: Official Google Antigravity CLI (`agy`)
-    // `--sandbox` allows read-only workspace inspection commands to auto-run cleanly in headless `-p` mode
-    const args: string[] = [
-      '--sandbox',
-      '--output-format',
-      'stream-json',
-      '--mode',
-      opts.accessMode === 'workspace-write' ? 'accept-edits' : 'plan',
-    ];
+    // NOTE: In headless `-p` mode, `--mode plan` blocks sandboxed `run_command` inspection;
+    // using `--sandbox` directly lets AGY run read-only inspection commands cleanly.
+    const args: string[] = ['--sandbox', '--output-format', 'stream-json'];
+
+    if (opts.accessMode === 'workspace-write') {
+      args.push('--mode', 'accept-edits');
+    }
 
     if (opts.model?.trim()) {
       args.push('--model', opts.model.trim());
