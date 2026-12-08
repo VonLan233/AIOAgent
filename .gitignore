@@ -3,3 +3,9 @@ dist/
 .aioagent/
 .DS_Store
 *.log
+*.tsbuildinfo
+coverage/
+.env
+.env.*
+# Local tool config (Claude Code launch/preview settings)
+.claude/
