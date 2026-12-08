@@ -13,11 +13,25 @@ export function createParserState(): ParserState {
   };
 }
 
-export function buildCleanEnv(): NodeJS.ProcessEnv {
+export function buildCleanEnv(adapterId?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   // Avoid nested Claude Code session guard when server is launched from inside Claude Code
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
+
+  // Claude Code uses its own bundled CA chain; inherited Homebrew SSL_CERT_FILE +
+  // NODE_OPTIONS=--use-openssl-ca causes UNABLE_TO_GET_ISSUER_CERT_LOCALLY errors.
+  if (adapterId === 'claude') {
+    delete env.SSL_CERT_FILE;
+    if (env.NODE_OPTIONS) {
+      const cleaned = env.NODE_OPTIONS.replace(/--use-openssl-ca\b/g, '').trim();
+      if (cleaned) {
+        env.NODE_OPTIONS = cleaned;
+      } else {
+        delete env.NODE_OPTIONS;
+      }
+    }
+  }
 
   const extraPaths = [
     '/opt/homebrew/bin',
@@ -47,6 +61,7 @@ export async function runJsonlCliAdapter(
   let model: string | undefined = opts.model;
   let usage: MessageUsage | undefined;
   let stderr = '';
+  let lastErrorMessage = '';
   let aborted = false;
 
   const startedAt = Date.now();
@@ -66,6 +81,9 @@ export async function runJsonlCliAdapter(
       case 'usage':
         usage = { ...usage, ...ev.usage };
         break;
+      case 'error':
+        lastErrorMessage = ev.message;
+        break;
       default:
         break;
     }
@@ -75,7 +93,7 @@ export async function runJsonlCliAdapter(
   return new Promise<CliRunResult>((resolve, reject) => {
     const child = spawn(opts.binaryPath, args, {
       cwd,
-      env: buildCleanEnv(),
+      env: buildCleanEnv(adapter.id),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -152,7 +170,7 @@ export async function runJsonlCliAdapter(
         durationMs: usage?.durationMs ?? durationMs,
       };
 
-      if (!aborted && exitCode !== 0 && !content.trim()) {
+      if (!aborted && exitCode !== 0 && !content.trim() && !lastErrorMessage) {
         const detail = stderr.trim() || `CLI 进程异常退出 (code ${exitCode ?? 'unknown'})`;
         dispatch({ type: 'error', message: detail });
       }
@@ -172,7 +190,9 @@ export async function runJsonlCliAdapter(
     child.stdin.on('error', () => {
       // Ignore EPIPE when child exits early
     });
-    child.stdin.write(stdin);
+    if (stdin.length > 0) {
+      child.stdin.write(stdin);
+    }
     child.stdin.end();
   });
 }

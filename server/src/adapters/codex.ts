@@ -1,5 +1,53 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CliAdapter, CliRunOptions, CliStreamEvent, ParserState } from '../types.js';
 import { runJsonlCliAdapter, safeJsonStringify } from './base.js';
+
+function unwrapNestedErrorMessage(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string }; message?: string };
+    return parsed?.error?.message || parsed?.message || raw;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * If ~/.codex/config.toml sets a default model that is not in ~/.codex/models_cache.json
+ * (e.g. a model unavailable on the signed-in ChatGPT account), pick the best cached model slug.
+ */
+export function resolveCodexFallbackModel(): string | undefined {
+  const home = process.env.HOME;
+  if (!home) return undefined;
+  const configPath = join(home, '.codex', 'config.toml');
+  const cachePath = join(home, '.codex', 'models_cache.json');
+  if (!existsSync(configPath) || !existsSync(cachePath)) return undefined;
+
+  try {
+    const configRaw = readFileSync(configPath, 'utf8');
+    const match = configRaw.match(/^\s*model\s*=\s*"([^"]+)"/m);
+    const configuredModel = match?.[1]?.trim();
+    if (!configuredModel) return undefined;
+
+    const cache = JSON.parse(readFileSync(cachePath, 'utf8')) as {
+      models?: Array<{ slug?: string }>;
+    };
+    const slugs = (cache.models ?? [])
+      .map((m) => m.slug)
+      .filter((s): s is string => typeof s === 'string' && s.length > 0);
+
+    if (slugs.length === 0 || slugs.includes(configuredModel)) {
+      return undefined;
+    }
+
+    // Prefer primary coding/chat models over reserve/auto-review helper slugs
+    const preferred =
+      slugs.find((s) => !s.includes('reserve') && !s.includes('auto-review')) ?? slugs[0];
+    return preferred;
+  } catch {
+    return undefined;
+  }
+}
 
 function emitIncrementalMapText(
   map: Map<string, number>,
@@ -166,13 +214,13 @@ export function parseCodexLine(line: string, state: ParserState): CliStreamEvent
 
   if (type === 'error' || type === 'turn.failed') {
     const errObj = obj.error as Record<string, unknown> | undefined;
-    const message =
+    const rawMessage =
       typeof obj.message === 'string'
         ? obj.message
         : typeof errObj?.message === 'string'
           ? errObj.message
           : safeJsonStringify(obj);
-    events.push({ type: 'error', message });
+    events.push({ type: 'error', message: unwrapNestedErrorMessage(rawMessage) });
   }
 
   return events;
@@ -191,8 +239,9 @@ export const codexAdapter: CliAdapter = {
       opts.accessMode === 'workspace-write' ? 'workspace-write' : 'read-only',
     ];
 
-    if (opts.model?.trim()) {
-      args.push('-m', opts.model.trim());
+    const resolvedModel = opts.model?.trim() || resolveCodexFallbackModel();
+    if (resolvedModel) {
+      args.push('-m', resolvedModel);
     }
 
     // Read full prompt from stdin

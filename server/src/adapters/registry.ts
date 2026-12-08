@@ -20,17 +20,56 @@ export function getAdapter(id: AgentId): CliAdapter {
   return ADAPTERS[id];
 }
 
-async function resolveBinary(command: string, customPath?: string): Promise<string | null> {
+function parseSemver(version: string | null): [number, number, number] {
+  if (!version) return [0, 0, 0];
+  const m = version.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return [0, 0, 0];
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+async function resolveBinary(
+  command: string,
+  customPath?: string
+): Promise<{ binaryPath: string; version: string | null } | null> {
   if (customPath?.trim()) {
-    return existsSync(customPath.trim()) ? customPath.trim() : null;
+    const p = customPath.trim();
+    if (!existsSync(p)) return null;
+    return { binaryPath: p, version: await getVersion(p) };
   }
   try {
-    const { stdout } = await execFileAsync('which', [command], {
+    const { stdout } = await execFileAsync('which', ['-a', command], {
       env: buildCleanEnv(),
       timeout: 3000,
     });
-    const resolved = stdout.trim().split('\n')[0]?.trim();
-    return resolved || null;
+    const candidates = Array.from(
+      new Set(
+        stdout
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && existsSync(l))
+      )
+    );
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) {
+      return { binaryPath: candidates[0], version: await getVersion(candidates[0]) };
+    }
+
+    // Prefer the highest semver binary when multiple installations exist (e.g. ~/.local/bin vs old Homebrew)
+    const probed = await Promise.all(
+      candidates.map(async (binaryPath) => ({
+        binaryPath,
+        version: await getVersion(binaryPath),
+      }))
+    );
+    probed.sort((a, b) => compareSemver(parseSemver(b.version), parseSemver(a.version)));
+    return probed[0];
   } catch {
     return null;
   }
@@ -56,14 +95,14 @@ export class CliRegistry {
   async checkOne(id: AgentId, settings?: CliSettings): Promise<AgentHealth> {
     const descriptor = AGENT_CATALOG[id];
     const customPath = settings?.customPaths?.[id];
-    let binaryPath = await resolveBinary(descriptor.cliCommand, customPath);
+    let resolved = await resolveBinary(descriptor.cliCommand, customPath);
     // For the Gemini slot, prefer `agy` and gracefully fall back to `gemini` if installed
-    if (!binaryPath && !customPath && id === 'gemini') {
-      binaryPath = await resolveBinary('gemini');
+    if (!resolved && !customPath && id === 'gemini') {
+      resolved = await resolveBinary('gemini');
     }
     const checkedAt = new Date().toISOString();
 
-    if (!binaryPath) {
+    if (!resolved) {
       const health: AgentHealth = {
         id,
         name: descriptor.name,
@@ -83,7 +122,7 @@ export class CliRegistry {
       return health;
     }
 
-    const version = await getVersion(binaryPath);
+    const { binaryPath, version } = resolved;
     const health: AgentHealth = {
       id,
       name: descriptor.name,

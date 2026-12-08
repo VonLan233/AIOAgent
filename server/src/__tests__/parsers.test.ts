@@ -130,7 +130,7 @@ describe('Codex JSONL parser', () => {
 });
 
 describe('Gemini / AGY stream-json parser', () => {
-  it('parses official Antigravity CLI (agy) init, step_update, and nested result envelope', () => {
+  it('parses official Antigravity CLI (agy) init, step_update.text_delta streaming, and nested result envelope', () => {
     const state = createParserState();
     const e1 = parseGeminiLine(
       JSON.stringify({ event: 'init', conversation_id: 'conv-42', model: 'gemini-3-pro' }),
@@ -141,26 +141,31 @@ describe('Gemini / AGY stream-json parser', () => {
     const e2 = parseGeminiLine(
       JSON.stringify({
         event: 'step_update',
-        step: { id: 'st-1', tool_name: 'read_file', state: 'ACTIVE', arguments: { path: 'a.ts' } },
+        step_update: {
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'Hello AGY',
+        },
       }),
       state
     );
-    expect(e2[0].type).toBe('tool_start');
+    expect(e2).toEqual([{ type: 'text_delta', text: 'Hello AGY' }]);
 
     const e3 = parseGeminiLine(
       JSON.stringify({
         event: 'result',
         result: {
           status: 'SUCCESS',
-          response: 'Final AGY answer',
+          response: 'Hello AGY',
           duration_seconds: 2.5,
           usage: { input_tokens: 300, output_tokens: 90 },
         },
       }),
       state
     );
+    // Already streamed via step_update.text_delta, so result.response is not duplicated
     expect(e3).toEqual([
-      { type: 'text_delta', text: 'Final AGY answer' },
       { type: 'usage', usage: { inputTokens: 300, outputTokens: 90, durationMs: 2500 } },
     ]);
 
@@ -176,6 +181,7 @@ describe('Gemini / AGY stream-json parser', () => {
     expect(inv.args).toContain('stream-json');
     expect(inv.args).toContain('--mode');
     expect(inv.args).toContain('plan');
+    expect(inv.args).not.toContain('--disable-slash-commands');
     expect(inv.args.at(-2)).toBe('-p');
     expect(inv.args.at(-1)).toContain('research architecture');
     expect(inv.stdin).toBe('');

@@ -65,14 +65,20 @@ export function parseGeminiLine(line: string, state: ParserState): CliStreamEven
     return events;
   }
 
-  // Antigravity CLI (`agy`) step_update events
+  // Antigravity CLI (`agy`) step_update events:
+  // { "event": "step_update", "step_update": { "state": "ACTIVE"|"DONE", "step_type": "agent_response", "text_delta": "..." } }
   if (kind === 'step_update') {
-    const step = (obj.step && typeof obj.step === 'object' ? obj.step : obj) as Record<
-      string,
-      unknown
-    >;
+    const step = (
+      obj.step_update && typeof obj.step_update === 'object'
+        ? obj.step_update
+        : obj.step && typeof obj.step === 'object'
+          ? obj.step
+          : obj
+    ) as Record<string, unknown>;
 
-    if (typeof step.delta === 'string' && step.delta.length > 0) {
+    if (typeof step.text_delta === 'string' && step.text_delta.length > 0) {
+      emitTextChunk(step.text_delta, true, state, events);
+    } else if (typeof step.delta === 'string' && step.delta.length > 0) {
       emitTextChunk(step.delta, true, state, events);
     } else if (typeof step.text === 'string' && step.text.length > 0) {
       emitTextChunk(step.text, false, state, events);
@@ -81,11 +87,13 @@ export function parseGeminiLine(line: string, state: ParserState): CliStreamEven
     }
 
     const thought =
-      typeof step.thought === 'string'
-        ? step.thought
-        : typeof step.thinking === 'string'
-          ? step.thinking
-          : undefined;
+      typeof step.thinking_delta === 'string'
+        ? step.thinking_delta
+        : typeof step.thought === 'string'
+          ? step.thought
+          : typeof step.thinking === 'string'
+            ? step.thinking
+            : undefined;
     if (thought) {
       events.push({ type: 'reasoning_delta', text: thought });
     }
@@ -97,32 +105,37 @@ export function parseGeminiLine(line: string, state: ParserState): CliStreamEven
           ? step.tool
           : undefined;
     if (toolName) {
+      const toolInfo =
+        step.tool_info && typeof step.tool_info === 'object'
+          ? (step.tool_info as Record<string, unknown>)
+          : undefined;
       const toolId =
         typeof step.tool_id === 'string'
           ? step.tool_id
-          : typeof step.id === 'string'
-            ? step.id
-            : `agy-tool-${toolName}`;
+          : typeof step.step_index === 'number'
+            ? `agy-step-${step.step_index}`
+            : typeof step.id === 'string'
+              ? step.id
+              : `agy-tool-${toolName}`;
       const stateVal = String(step.state ?? obj.state ?? '').toUpperCase();
       if (stateVal === 'DONE' || stateVal === 'COMPLETED' || stateVal === 'ERROR') {
+        const errInfo = toolInfo?.error as Record<string, unknown> | undefined;
+        const outputVal =
+          errInfo?.message ?? step.output ?? toolInfo?.output ?? toolInfo?.result;
         events.push({
           type: 'tool_end',
           id: toolId,
           name: toolName,
-          output: step.output !== undefined ? safeJsonStringify(step.output, 600) : undefined,
+          output: outputVal !== undefined ? safeJsonStringify(outputVal, 600) : undefined,
           isError: stateVal === 'ERROR',
         });
       } else {
+        const rawInput = toolInfo?.parameters ?? step.arguments ?? step.parameters;
         events.push({
           type: 'tool_start',
           id: toolId,
           name: toolName,
-          input:
-            step.arguments !== undefined
-              ? safeJsonStringify(step.arguments)
-              : step.parameters !== undefined
-                ? safeJsonStringify(step.parameters)
-                : undefined,
+          input: rawInput !== undefined ? safeJsonStringify(rawInput) : undefined,
         });
       }
     }
@@ -297,7 +310,6 @@ export const geminiAdapter: CliAdapter = {
     const args: string[] = [
       '--output-format',
       'stream-json',
-      '--disable-slash-commands',
       '--mode',
       opts.accessMode === 'workspace-write' ? 'accept-edits' : 'plan',
     ];
