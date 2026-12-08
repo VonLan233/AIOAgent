@@ -265,6 +265,8 @@ export const codexAdapter: CliAdapter = {
       'exec',
       '--json',
       '--skip-git-repo-check',
+      '-c',
+      'approval_policy="never"',
       '-C',
       opts.cwd,
       '-s',
@@ -296,8 +298,9 @@ export const codexAdapter: CliAdapter = {
 
     const runAttempt = (modelOverride: string | undefined, suppressUnsupportedError: boolean) => {
       attemptError = '';
-      if (modelOverride) {
-        opts.onEvent({ type: 'init', model: modelOverride });
+      const displayModel = modelOverride || configuredDefault;
+      if (displayModel) {
+        opts.onEvent({ type: 'init', model: displayModel });
       }
       return runJsonlCliAdapter(this, {
         ...opts,
