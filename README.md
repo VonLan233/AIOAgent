@@ -1,5 +1,7 @@
 # AIOAgent
 
+[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
 **本地多 Agent 协同工作台**：在一个网页里调度本机已登录的官方 CLI，包括 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)（`claude`）、[Codex CLI](https://github.com/openai/codex)（`codex`）和 Google Antigravity CLI（`agy`），实现多模型「圆桌讨论」与「分工流水线」。
 
 - **零额外 OAuth / API Key**：直接复用各 CLI 自己的官方登录态，不做任何凭据中转。
@@ -153,3 +155,13 @@ npm run build     # shared → server → web
 
 **CLI 显示「未安装」**
 先在终端里确认 `which claude codex agy` 能找到对应命令；找不到的话，在「本地官方 CLI 状态」面板中填写可执行文件的绝对路径。
+
+## 许可协议
+
+本项目采用 [知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议（CC BY-NC-SA 4.0）](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans) 授权，完整条款见 [LICENSE](LICENSE)。
+
+- **署名**：使用或转载时须注明原作者 VonLan233 和本仓库链接。
+- **非商业性使用**：不得用于商业目的。
+- **相同方式共享**：基于本项目修改或二次创作的作品，须以相同协议发布。
+
+如需商业授权，请通过 GitHub 联系作者。

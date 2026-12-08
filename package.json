@@ -2,6 +2,7 @@
   "name": "aioagent",
   "version": "0.1.0",
   "private": true,
+  "license": "CC-BY-NC-SA-4.0",
   "description": "Local multi-agent workbench that orchestrates the official Claude Code, Codex and Antigravity (agy) CLIs — no extra OAuth or API keys",
   "workspaces": [
     "packages/shared",
