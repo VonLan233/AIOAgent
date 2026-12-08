@@ -1,0 +1,465 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  FolderOpen,
+  GitBranch,
+  Layers,
+  Lock,
+  MessageSquare,
+  Pencil,
+  Unlock,
+} from 'lucide-react';
+import type {
+  AgentHealth,
+  CliSettings,
+  OrchestrationMode,
+  PipelineTemplate,
+  Room,
+  ServerWsEvent,
+  WorkspaceAccessMode,
+} from '@aioagent/shared';
+import { api, connectWs } from './api';
+import { AgentHealthModal } from './components/AgentHealthModal';
+import { CompareExtensionView } from './components/ExtensionStubs';
+import { PipelineView } from './components/PipelineView';
+import { RoundtableView } from './components/RoundtableView';
+import { Sidebar } from './components/Sidebar';
+
+export function App() {
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [agents, setAgents] = useState<AgentHealth[]>([]);
+  const [cliSettings, setCliSettings] = useState<CliSettings>({ customPaths: {} });
+  const [templates, setTemplates] = useState<PipelineTemplate[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [healthModalOpen, setHealthModalOpen] = useState(false);
+
+  const [runningRooms, setRunningRooms] = useState<Record<string, { running: boolean; phaseLabel?: string }>>({});
+  const [promotedGoal, setPromotedGoal] = useState<string | undefined>(undefined);
+  const [editingWorkspace, setEditingWorkspace] = useState(false);
+  const [workspaceDirDraft, setWorkspaceDirDraft] = useState('');
+  const [toastError, setToastError] = useState<string | null>(null);
+
+  const activeRoom = rooms.find((r) => r.id === activeRoomId) ?? rooms[0] ?? null;
+
+  const showError = useCallback((msg: string) => {
+    setToastError(msg);
+    window.setTimeout(() => setToastError((cur) => (cur === msg ? null : cur)), 5000);
+  }, []);
+
+  // Initial load
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [roomsRes, healthRes, tplRes] = await Promise.all([
+          api.listRooms(),
+          api.getHealth(),
+          api.getTemplates(),
+        ]);
+        setRooms(roomsRes.rooms);
+        if (roomsRes.rooms[0]) {
+          setActiveRoomId(roomsRes.rooms[0].id);
+        }
+        setAgents(healthRes.agents);
+        setCliSettings(healthRes.cliSettings);
+        setTemplates(tplRes.templates);
+      } catch (err) {
+        showError(err instanceof Error ? err.message : '初始化加载失败');
+      }
+    })();
+  }, [showError]);
+
+  // WebSocket live event reducer
+  useEffect(() => {
+    return connectWs(
+      (event: ServerWsEvent) => {
+        switch (event.type) {
+          case 'health:updated':
+            setAgents(event.agents);
+            break;
+
+          case 'room:updated':
+            setRooms((prev) => {
+              const idx = prev.findIndex((r) => r.id === event.room.id);
+              if (idx === -1) return [event.room, ...prev];
+              const copy = [...prev];
+              copy[idx] = event.room;
+              return copy;
+            });
+            break;
+
+          case 'message:created':
+            setRooms((prev) =>
+              prev.map((r) => {
+                if (r.id !== event.roomId) return r;
+                if (r.messages.some((m) => m.id === event.message.id)) return r;
+                return { ...r, messages: [...r.messages, event.message] };
+              })
+            );
+            break;
+
+          case 'message:delta':
+            setRooms((prev) =>
+              prev.map((r) => {
+                if (r.id !== event.roomId) return r;
+                const messages = r.messages.map((m) => {
+                  if (m.id !== event.messageId) return m;
+                  return {
+                    ...m,
+                    content: event.deltaText ? m.content + event.deltaText : m.content,
+                    reasoning: event.deltaReasoning
+                      ? (m.reasoning ?? '') + event.deltaReasoning
+                      : m.reasoning,
+                    model: event.model ?? m.model,
+                  };
+                });
+                // Also mirror live delta into active pipeline step if linked
+                let activePipeline = r.activePipeline;
+                if (activePipeline && event.deltaText) {
+                  const targetMsg = messages.find((m) => m.id === event.messageId);
+                  if (targetMsg?.pipelineStepId) {
+                    activePipeline = {
+                      ...activePipeline,
+                      steps: activePipeline.steps.map((s) =>
+                        s.stepId === targetMsg.pipelineStepId
+                          ? { ...s, output: targetMsg.content }
+                          : s
+                      ),
+                    };
+                  }
+                }
+                return { ...r, messages, activePipeline };
+              })
+            );
+            break;
+
+          case 'message:tool':
+            setRooms((prev) =>
+              prev.map((r) => {
+                if (r.id !== event.roomId) return r;
+                return {
+                  ...r,
+                  messages: r.messages.map((m) => {
+                    if (m.id !== event.messageId) return m;
+                    const idx = m.tools.findIndex((t) => t.id === event.tool.id);
+                    const tools =
+                      idx === -1
+                        ? [...m.tools, event.tool]
+                        : m.tools.map((t, i) => (i === idx ? event.tool : t));
+                    return { ...m, tools };
+                  }),
+                };
+              })
+            );
+            break;
+
+          case 'message:completed':
+            setRooms((prev) =>
+              prev.map((r) => {
+                if (r.id !== event.roomId) return r;
+                return {
+                  ...r,
+                  messages: r.messages.map((m) =>
+                    m.id === event.message.id ? event.message : m
+                  ),
+                };
+              })
+            );
+            break;
+
+          case 'pipeline:updated':
+            setRooms((prev) =>
+              prev.map((r) =>
+                r.id === event.roomId ? { ...r, activePipeline: event.pipeline } : r
+              )
+            );
+            break;
+
+          case 'run:status':
+            setRunningRooms((prev) => ({
+              ...prev,
+              [event.roomId]: { running: event.running, phaseLabel: event.phaseLabel },
+            }));
+            break;
+
+          case 'error':
+            showError(event.message);
+            break;
+        }
+      },
+      setWsConnected
+    );
+  }, [showError]);
+
+  const handleCreateRoom = async () => {
+    try {
+      const { room } = await api.createRoom({
+        workspaceDir: activeRoom?.workspace.directory,
+      });
+      setRooms((prev) => [room, ...prev.filter((r) => r.id !== room.id)]);
+      setActiveRoomId(room.id);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '创建失败');
+    }
+  };
+
+  const handleDeleteRoom = async (id: string) => {
+    try {
+      await api.deleteRoom(id);
+      setRooms((prev) => {
+        const next = prev.filter((r) => r.id !== id);
+        if (activeRoomId === id) {
+          setActiveRoomId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const switchMode = async (mode: OrchestrationMode) => {
+    if (!activeRoom) return;
+    try {
+      await api.updateRoom(activeRoom.id, { activeMode: mode });
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '切换模式失败');
+    }
+  };
+
+  const toggleWorkspaceAccess = async () => {
+    if (!activeRoom) return;
+    const nextMode: WorkspaceAccessMode =
+      activeRoom.workspace.accessMode === 'read-only' ? 'workspace-write' : 'read-only';
+    await api.updateRoom(activeRoom.id, { workspace: { accessMode: nextMode } });
+  };
+
+  const saveWorkspaceDir = async () => {
+    if (!activeRoom) return;
+    if (workspaceDirDraft.trim()) {
+      await api.updateRoom(activeRoom.id, {
+        workspace: { directory: workspaceDirDraft.trim() },
+      });
+    }
+    setEditingWorkspace(false);
+  };
+
+  const runState = activeRoom ? runningRooms[activeRoom.id] : undefined;
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[#0b0d12] text-slate-100">
+      <Sidebar
+        rooms={rooms}
+        activeRoomId={activeRoom?.id ?? null}
+        agents={agents}
+        wsConnected={wsConnected}
+        onSelectRoom={setActiveRoomId}
+        onCreateRoom={() => void handleCreateRoom()}
+        onDeleteRoom={(id) => void handleDeleteRoom(id)}
+        onOpenHealth={() => setHealthModalOpen(true)}
+      />
+
+      <main className="flex flex-1 flex-col overflow-hidden">
+        {/* Top Bar */}
+        {activeRoom && (
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 bg-[#0e1118] px-5 py-3">
+            {/* Mode Switcher */}
+            <div className="flex items-center gap-3">
+              <h1 className="max-w-[200px] truncate text-sm font-semibold text-white">
+                {activeRoom.title}
+              </h1>
+              <div className="inline-flex rounded-xl border border-slate-800 bg-[#0a0c12] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => void switchMode('roundtable')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    activeRoom.activeMode === 'roundtable'
+                      ? 'bg-[#1a2133] text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+                  圆桌讨论
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void switchMode('pipeline')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    activeRoom.activeMode === 'pipeline'
+                      ? 'bg-[#1a2133] text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
+                  分工流水线
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void switchMode('compare')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    activeRoom.activeMode === 'compare'
+                      ? 'bg-[#1a2133] text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5 text-amber-400" />
+                  对比 / 扩展
+                </button>
+              </div>
+            </div>
+
+            {/* Workspace Bar */}
+            <div className="flex items-center gap-2 text-xs">
+              {editingWorkspace ? (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={workspaceDirDraft}
+                    onChange={(e) => setWorkspaceDirDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void saveWorkspaceDir();
+                      if (e.key === 'Escape') setEditingWorkspace(false);
+                    }}
+                    className="w-64 rounded-lg border border-indigo-500/60 bg-[#0b0e15] px-2.5 py-1 font-mono text-[11px] text-slate-100 focus:outline-none"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void saveWorkspaceDir()}
+                    className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] text-white"
+                  >
+                    确定
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceDirDraft(activeRoom.workspace.directory);
+                    setEditingWorkspace(true);
+                  }}
+                  className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-slate-800 bg-[#121622] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-slate-700 hover:text-white"
+                  title={`工作目录：${activeRoom.workspace.directory}（点击修改）`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <span className="truncate">{activeRoom.workspace.directory}</span>
+                  <Pencil className="h-3 w-3 shrink-0 text-slate-500" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void toggleWorkspaceAccess()}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                  activeRoom.workspace.accessMode === 'workspace-write'
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                }`}
+                title="切换官方 CLI 对工作区的默认写入权限"
+              >
+                {activeRoom.workspace.accessMode === 'workspace-write' ? (
+                  <>
+                    <Unlock className="h-3 w-3" />
+                    允许写入
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3 w-3" />
+                    只读安全
+                  </>
+                )}
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Toast Error */}
+        {toastError && (
+          <div className="border-b border-rose-500/30 bg-rose-500/15 px-5 py-2 text-xs text-rose-200">
+            {toastError}
+          </div>
+        )}
+
+        {/* Active Stage */}
+        {activeRoom && (
+          <div className="flex-1 overflow-hidden">
+            {activeRoom.activeMode === 'roundtable' ? (
+              <RoundtableView
+                room={activeRoom}
+                agents={agents}
+                running={Boolean(runState?.running)}
+                phaseLabel={runState?.phaseLabel}
+                onUpdateRoundtable={(patch) =>
+                  void api.updateRoom(activeRoom.id, { roundtable: patch })
+                }
+                onSend={async (text) => {
+                  await api.sendRoundtable(activeRoom.id, text);
+                }}
+                onAbort={async () => {
+                  await api.abortRoom(activeRoom.id);
+                }}
+                onClear={async () => {
+                  await api.clearRoom(activeRoom.id);
+                }}
+                onOpenHealth={() => setHealthModalOpen(true)}
+                onPromoteToPipeline={(text) => {
+                  setPromotedGoal(text);
+                  void switchMode('pipeline');
+                }}
+              />
+            ) : activeRoom.activeMode === 'pipeline' ? (
+              <PipelineView
+                room={activeRoom}
+                agents={agents}
+                templates={templates}
+                running={Boolean(runState?.running)}
+                promotedGoal={promotedGoal}
+                onClearPromotedGoal={() => setPromotedGoal(undefined)}
+                onStartPipeline={async (body) => {
+                  await api.startPipeline(activeRoom.id, body);
+                }}
+                onApproveStep={async (editedOutput) => {
+                  await api.approvePipelineStep(activeRoom.id, editedOutput);
+                }}
+                onRetryStep={async (stepIndex, feedback) => {
+                  await api.retryPipelineStep(activeRoom.id, stepIndex, feedback);
+                }}
+                onSkipStep={async (stepIndex) => {
+                  await api.skipPipelineStep(activeRoom.id, stepIndex);
+                }}
+                onAbort={async () => {
+                  await api.abortRoom(activeRoom.id);
+                }}
+              />
+            ) : (
+              <CompareExtensionView
+                onSwitchToParallelRoundtable={() => {
+                  void api.updateRoom(activeRoom.id, {
+                    activeMode: 'roundtable',
+                    roundtable: { mode: 'parallel' },
+                  });
+                }}
+              />
+            )}
+          </div>
+        )}
+      </main>
+
+      <AgentHealthModal
+        open={healthModalOpen}
+        onClose={() => setHealthModalOpen(false)}
+        agents={agents}
+        cliSettings={cliSettings}
+        onRefresh={async () => {
+          const res = await api.getHealth();
+          setAgents(res.agents);
+          setCliSettings(res.cliSettings);
+        }}
+        onSaveSettings={async (next) => {
+          const res = await api.saveCliSettings(next);
+          setCliSettings(res.cliSettings);
+          setAgents(res.agents);
+        }}
+      />
+    </div>
+  );
+}

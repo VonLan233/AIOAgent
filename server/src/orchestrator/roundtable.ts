@@ -1,0 +1,429 @@
+import { nanoid } from 'nanoid';
+import {
+  AGENT_CATALOG,
+  type AgentId,
+  type Room,
+  type RoomMessage,
+  type ServerWsEvent,
+  type ToolActivity,
+} from '@aioagent/shared';
+import { CliRegistry, getAdapter } from '../adapters/registry.js';
+import type { LocalStore } from '../store/db.js';
+import {
+  buildCritiquePrompt,
+  buildDirectOrPositionPrompt,
+  buildRoundtableSystemPrompt,
+  buildSynthesisPrompt,
+  parseMentions,
+} from './context.js';
+
+export type BroadcastFn = (event: ServerWsEvent) => void;
+
+export interface RunControllerManager {
+  create(roomId: string): AbortController;
+  abort(roomId: string): boolean;
+  isRunning(roomId: string): boolean;
+  clear(roomId: string, controller: AbortController): void;
+}
+
+export function createRunControllerManager(): RunControllerManager {
+  const controllers = new Map<string, AbortController>();
+  return {
+    create(roomId: string) {
+      const existing = controllers.get(roomId);
+      if (existing) {
+        existing.abort();
+      }
+      const next = new AbortController();
+      controllers.set(roomId, next);
+      return next;
+    },
+    abort(roomId: string) {
+      const existing = controllers.get(roomId);
+      if (!existing) return false;
+      existing.abort();
+      controllers.delete(roomId);
+      return true;
+    },
+    isRunning(roomId: string) {
+      return controllers.has(roomId);
+    },
+    clear(roomId: string, controller: AbortController) {
+      if (controllers.get(roomId) === controller) {
+        controllers.delete(roomId);
+      }
+    },
+  };
+}
+
+export class RoundtableEngine {
+  constructor(
+    private readonly store: LocalStore,
+    private readonly registry: CliRegistry,
+    private readonly runs: RunControllerManager,
+    private readonly broadcast: BroadcastFn
+  ) {}
+
+  async executeAgentTurn(params: {
+    room: Room;
+    agentId: AgentId;
+    prompt: string;
+    systemPrompt: string;
+    roleTag: string;
+    roundNumber?: number;
+    roundPhase: RoomMessage['roundPhase'];
+    pipelineStepId?: string;
+    accessModeOverride?: Room['workspace']['accessMode'];
+    modelOverride?: string;
+    signal: AbortSignal;
+    onTextUpdate?: (fullText: string) => void;
+  }): Promise<RoomMessage> {
+    const { room, agentId } = params;
+    const descriptor = AGENT_CATALOG[agentId];
+    const now = new Date().toISOString();
+
+    const message: RoomMessage = {
+      id: nanoid(12),
+      roomId: room.id,
+      sender: agentId,
+      senderLabel: descriptor.name,
+      roleTag: params.roleTag,
+      roundNumber: params.roundNumber,
+      roundPhase: params.roundPhase,
+      pipelineStepId: params.pipelineStepId,
+      content: '',
+      reasoning: '',
+      tools: [],
+      status: 'streaming',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    room.messages.push(message);
+    this.store.saveRoom(room);
+    this.broadcast({ type: 'message:created', roomId: room.id, message });
+
+    const health =
+      this.registry.getCached(agentId) ??
+      (await this.registry.checkOne(agentId, this.store.getCliSettings()));
+
+    if (!health.installed || !health.binaryPath) {
+      message.status = 'error';
+      message.errorMessage = `${descriptor.name} 尚未安装或不在 PATH 中。安装命令：${descriptor.installHint}`;
+      message.updatedAt = new Date().toISOString();
+      this.store.saveRoom(room);
+      this.broadcast({ type: 'message:completed', roomId: room.id, message });
+      return message;
+    }
+
+    const adapter = getAdapter(agentId);
+    const model = params.modelOverride ?? room.roundtable.modelOverrides?.[agentId];
+
+    try {
+      const result = await adapter.run({
+        prompt: params.prompt,
+        systemPrompt: params.systemPrompt,
+        cwd: room.workspace.directory,
+        accessMode: params.accessModeOverride ?? room.workspace.accessMode,
+        model,
+        binaryPath: health.binaryPath,
+        signal: params.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'init') {
+            if (ev.model) message.model = ev.model;
+            if (ev.sessionId) message.cliSessionId = ev.sessionId;
+            if (ev.model) {
+              this.broadcast({
+                type: 'message:delta',
+                roomId: room.id,
+                messageId: message.id,
+                model: ev.model,
+              });
+            }
+          } else if (ev.type === 'text_delta') {
+            message.content += ev.text;
+            message.updatedAt = new Date().toISOString();
+            params.onTextUpdate?.(message.content);
+            this.broadcast({
+              type: 'message:delta',
+              roomId: room.id,
+              messageId: message.id,
+              deltaText: ev.text,
+            });
+          } else if (ev.type === 'reasoning_delta') {
+            message.reasoning = (message.reasoning ?? '') + ev.text;
+            message.updatedAt = new Date().toISOString();
+            this.broadcast({
+              type: 'message:delta',
+              roomId: room.id,
+              messageId: message.id,
+              deltaReasoning: ev.text,
+            });
+          } else if (ev.type === 'tool_start') {
+            const tool: ToolActivity = {
+              id: ev.id,
+              name: ev.name,
+              input: ev.input,
+              status: 'running',
+            };
+            message.tools.push(tool);
+            this.broadcast({ type: 'message:tool', roomId: room.id, messageId: message.id, tool });
+          } else if (ev.type === 'tool_end') {
+            const existing = message.tools.find((t) => t.id === ev.id);
+            const tool: ToolActivity = existing ?? {
+              id: ev.id || nanoid(6),
+              name: ev.name ?? 'tool',
+              status: ev.isError ? 'error' : 'done',
+            };
+            tool.output = ev.output;
+            tool.status = ev.isError ? 'error' : 'done';
+            if (!existing) message.tools.push(tool);
+            this.broadcast({ type: 'message:tool', roomId: room.id, messageId: message.id, tool });
+          } else if (ev.type === 'error') {
+            message.errorMessage = ev.message;
+          }
+        },
+      });
+
+      message.content = result.content || message.content;
+      message.reasoning = result.reasoning || message.reasoning;
+      message.model = result.model ?? message.model;
+      message.cliSessionId = result.sessionId ?? message.cliSessionId;
+      message.usage = result.usage;
+
+      if (result.aborted) {
+        message.status = 'aborted';
+      } else if (result.exitCode !== 0 && !message.content.trim()) {
+        message.status = 'error';
+        message.errorMessage =
+          message.errorMessage || result.stderr || `${descriptor.name} CLI 返回错误码 ${result.exitCode}`;
+      } else {
+        message.status = 'done';
+      }
+    } catch (err) {
+      message.status = 'error';
+      message.errorMessage = err instanceof Error ? err.message : String(err);
+    }
+
+    message.updatedAt = new Date().toISOString();
+    this.store.saveRoom(room);
+    this.broadcast({ type: 'message:completed', roomId: room.id, message });
+    return message;
+  }
+
+  async sendMessage(roomId: string, rawText: string, overrideMode?: 'parallel' | 'debate'): Promise<void> {
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new Error(`找不到协作室 ${roomId}`);
+
+    const text = rawText.trim();
+    if (!text) throw new Error('消息内容不能为空');
+
+    // Auto-title brand new rooms from first message
+    if (room.messages.length === 0 && room.title === '新建协作室') {
+      room.title = text.replace(/@(claude|codex|gemini|all)\s*/gi, '').trim().slice(0, 24) || '新建协作室';
+    }
+
+    const priorHistory = [...room.messages];
+    const now = new Date().toISOString();
+    const userMessage: RoomMessage = {
+      id: nanoid(12),
+      roomId: room.id,
+      sender: 'user',
+      senderLabel: '你',
+      content: text,
+      tools: [],
+      status: 'done',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    room.messages.push(userMessage);
+    this.store.saveRoom(room);
+    this.broadcast({ type: 'room:updated', room });
+
+    const controller = this.runs.create(room.id);
+    const signal = controller.signal;
+
+    const healthList = await this.registry.checkAll(this.store.getCliSettings());
+    const readyIds = new Set(healthList.filter((h) => h.installed).map((h) => h.id));
+
+    const mentions = parseMentions(text, room.roundtable.participants);
+    const mode = overrideMode ?? room.roundtable.mode;
+
+    try {
+      // Case 1: Explicit @mention routing
+      if (mentions.length > 0) {
+        this.broadcast({
+          type: 'run:status',
+          roomId: room.id,
+          running: true,
+          phaseLabel: `定向呼叫 ${mentions.map((m) => AGENT_CATALOG[m].name).join('、')}`,
+        });
+
+        const prompt = buildDirectOrPositionPrompt(text, priorHistory);
+        await Promise.all(
+          mentions.map((agentId) =>
+            this.executeAgentTurn({
+              room,
+              agentId,
+              prompt,
+              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'direct'),
+              roleTag: '定向回应',
+              roundPhase: 'direct',
+              signal,
+            })
+          )
+        );
+        return;
+      }
+
+      // Case 2: All active participants
+      const activeParticipants = room.roundtable.participants.filter((id) => readyIds.has(id));
+      const missingParticipants = room.roundtable.participants.filter((id) => !readyIds.has(id));
+
+      if (activeParticipants.length === 0) {
+        this.postSystemNote(
+          room,
+          `当前选中的参与模型（${room.roundtable.participants.join(', ')}）均未在本机检测到官方 CLI，请先在右上角「CLI 状态」中检查安装与登录状态。`
+        );
+        return;
+      }
+
+      if (missingParticipants.length > 0) {
+        this.postSystemNote(
+          room,
+          `已自动跳过未安装的 CLI：${missingParticipants.map((id) => AGENT_CATALOG[id].name).join('、')}。本次由 ${activeParticipants.map((id) => AGENT_CATALOG[id].name).join('、')} 参与讨论。`
+        );
+      }
+
+      if (mode === 'parallel' || room.roundtable.rounds <= 1 || activeParticipants.length === 1) {
+        this.broadcast({
+          type: 'run:status',
+          roomId: room.id,
+          running: true,
+          phaseLabel: `并行回应中（${activeParticipants.map((id) => AGENT_CATALOG[id].name).join(' · ')}）`,
+        });
+        const prompt = buildDirectOrPositionPrompt(text, priorHistory);
+        await Promise.all(
+          activeParticipants.map((agentId) =>
+            this.executeAgentTurn({
+              room,
+              agentId,
+              prompt,
+              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'direct'),
+              roleTag: '并行视角',
+              roundNumber: 1,
+              roundPhase: 'direct',
+              signal,
+            })
+          )
+        );
+        return;
+      }
+
+      // Multi-round Debate: Round 1 (Independent Positions)
+      this.broadcast({
+        type: 'run:status',
+        roomId: room.id,
+        running: true,
+        phaseLabel: '第 1 轮 / 独立立场陈述',
+      });
+      const r1Prompt = buildDirectOrPositionPrompt(text, priorHistory);
+      const r1Messages = await Promise.all(
+        activeParticipants.map((agentId) =>
+          this.executeAgentTurn({
+            room,
+            agentId,
+            prompt: r1Prompt,
+            systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'position'),
+            roleTag: '第 1 轮 · 独立立场',
+            roundNumber: 1,
+            roundPhase: 'position',
+            signal,
+          })
+        )
+      );
+
+      if (signal.aborted) return;
+
+      const r1Success = r1Messages
+        .filter((m) => m.status === 'done' && m.content.trim().length > 0)
+        .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+
+      if (r1Success.length === 0) return;
+
+      // Round 2: Cross-critique
+      this.broadcast({
+        type: 'run:status',
+        roomId: room.id,
+        running: true,
+        phaseLabel: '第 2 轮 / 交叉互评与挑战',
+      });
+
+      const r2Messages = await Promise.all(
+        activeParticipants.map((agentId) =>
+          this.executeAgentTurn({
+            room,
+            agentId,
+            prompt: buildCritiquePrompt(text, agentId, r1Success),
+            systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'critique'),
+            roleTag: '第 2 轮 · 交叉互评',
+            roundNumber: 2,
+            roundPhase: 'critique',
+            signal,
+          })
+        )
+      );
+
+      if (signal.aborted || room.roundtable.rounds < 3) return;
+
+      const r2Success = r2Messages
+        .filter((m) => m.status === 'done' && m.content.trim().length > 0)
+        .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
+
+      // Round 3: Moderator synthesis
+      const moderator = readyIds.has(room.roundtable.moderator)
+        ? room.roundtable.moderator
+        : activeParticipants[0];
+
+      this.broadcast({
+        type: 'run:status',
+        roomId: room.id,
+        running: true,
+        phaseLabel: `第 3 轮 / ${AGENT_CATALOG[moderator].name} 汇总共识`,
+      });
+
+      await this.executeAgentTurn({
+        room,
+        agentId: moderator,
+        prompt: buildSynthesisPrompt(text, r1Success, r2Success),
+        systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
+        roleTag: '第 3 轮 · 主持人共识汇总',
+        roundNumber: 3,
+        roundPhase: 'synthesis',
+        signal,
+      });
+    } finally {
+      this.runs.clear(room.id, controller);
+      this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+    }
+  }
+
+  private postSystemNote(room: Room, content: string): void {
+    const now = new Date().toISOString();
+    const msg: RoomMessage = {
+      id: nanoid(12),
+      roomId: room.id,
+      sender: 'system',
+      senderLabel: '工作台调度器',
+      content,
+      tools: [],
+      status: 'done',
+      createdAt: now,
+      updatedAt: now,
+    };
+    room.messages.push(msg);
+    this.store.saveRoom(room);
+    this.broadcast({ type: 'message:created', roomId: room.id, message: msg });
+  }
+}

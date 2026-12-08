@@ -1,0 +1,214 @@
+import type { CliAdapter, CliRunOptions, CliStreamEvent, ParserState } from '../types.js';
+import { runJsonlCliAdapter, safeJsonStringify } from './base.js';
+
+function emitIncrementalMapText(
+  map: Map<string, number>,
+  itemId: string,
+  fullText: string
+): string | null {
+  const prevLen = map.get(itemId) ?? 0;
+  if (fullText.length <= prevLen) return null;
+  const delta = fullText.slice(prevLen);
+  map.set(itemId, fullText.length);
+  return delta;
+}
+
+export function parseCodexLine(line: string, state: ParserState): CliStreamEvent[] {
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+
+  const events: CliStreamEvent[] = [];
+
+  // Format A: codex-cli 0.42+ msg envelope ({ id, msg: { type, ... } })
+  if (obj.msg && typeof obj.msg === 'object') {
+    const msg = obj.msg as Record<string, unknown>;
+    const msgType = msg.type;
+
+    if (msgType === 'session_configured') {
+      events.push({
+        type: 'init',
+        sessionId: typeof msg.session_id === 'string' ? msg.session_id : undefined,
+        model: typeof msg.model === 'string' ? msg.model : undefined,
+      });
+    } else if (msgType === 'agent_message_delta' && typeof msg.delta === 'string') {
+      state.hasStreamedText = true;
+      state.hasEmittedAnyText = true;
+      events.push({ type: 'text_delta', text: msg.delta });
+    } else if (msgType === 'agent_message' && typeof msg.message === 'string') {
+      if (!state.hasStreamedText && msg.message.length > 0) {
+        state.hasEmittedAnyText = true;
+        events.push({ type: 'text_delta', text: msg.message });
+      }
+    } else if (msgType === 'agent_reasoning_delta' && typeof msg.delta === 'string') {
+      events.push({ type: 'reasoning_delta', text: msg.delta });
+    } else if (msgType === 'agent_reasoning' && typeof msg.text === 'string') {
+      if (!state.hasStreamedText && msg.text.length > 0) {
+        events.push({ type: 'reasoning_delta', text: msg.text });
+      }
+    } else if (msgType === 'exec_command_begin') {
+      const cmd = Array.isArray(msg.command) ? msg.command.join(' ') : String(msg.command ?? '');
+      events.push({
+        type: 'tool_start',
+        id: typeof msg.call_id === 'string' ? msg.call_id : `cmd-${Date.now()}`,
+        name: 'shell',
+        input: cmd,
+      });
+    } else if (msgType === 'exec_command_end') {
+      const out =
+        typeof msg.formatted_output === 'string'
+          ? msg.formatted_output
+          : typeof msg.stdout === 'string'
+            ? msg.stdout
+            : '';
+      events.push({
+        type: 'tool_end',
+        id: typeof msg.call_id === 'string' ? msg.call_id : '',
+        output: safeJsonStringify(out, 600),
+        isError: typeof msg.exit_code === 'number' ? msg.exit_code !== 0 : false,
+      });
+    } else if (msgType === 'token_count') {
+      const info = msg.info as Record<string, unknown> | undefined;
+      const totalUsage = (info?.total_token_usage ?? msg) as Record<string, unknown>;
+      events.push({
+        type: 'usage',
+        usage: {
+          inputTokens: typeof totalUsage.input_tokens === 'number' ? totalUsage.input_tokens : undefined,
+          outputTokens: typeof totalUsage.output_tokens === 'number' ? totalUsage.output_tokens : undefined,
+        },
+      });
+    } else if (msgType === 'error' || msgType === 'stream_error') {
+      const errMsg = typeof msg.message === 'string' ? msg.message : safeJsonStringify(msg);
+      events.push({ type: 'error', message: errMsg });
+    }
+    return events;
+  }
+
+  // Format B: newer codex exec --json (thread.*/turn.*/item.*)
+  const type = obj.type;
+  if (type === 'thread.started') {
+    events.push({
+      type: 'init',
+      sessionId: typeof obj.thread_id === 'string' ? obj.thread_id : undefined,
+    });
+    return events;
+  }
+
+  if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
+    const item = obj.item as Record<string, unknown> | undefined;
+    if (!item) return events;
+    const itemId = typeof item.id === 'string' ? item.id : 'default';
+    const itemType = item.type;
+
+    if (itemType === 'agent_message' && typeof item.text === 'string') {
+      const delta = emitIncrementalMapText(state.itemTextLengths, itemId, item.text);
+      if (delta) {
+        state.hasStreamedText = true;
+        state.hasEmittedAnyText = true;
+        events.push({ type: 'text_delta', text: delta });
+      }
+    } else if (itemType === 'reasoning' && typeof item.text === 'string') {
+      const delta = emitIncrementalMapText(state.itemReasoningLengths, itemId, item.text);
+      if (delta) {
+        events.push({ type: 'reasoning_delta', text: delta });
+      }
+    } else if (itemType === 'command_execution') {
+      if (type === 'item.started') {
+        events.push({
+          type: 'tool_start',
+          id: itemId,
+          name: 'shell',
+          input: typeof item.command === 'string' ? item.command : safeJsonStringify(item.command),
+        });
+      } else if (type === 'item.completed') {
+        events.push({
+          type: 'tool_end',
+          id: itemId,
+          output:
+            typeof item.aggregated_output === 'string'
+              ? safeJsonStringify(item.aggregated_output, 600)
+              : undefined,
+          isError: typeof item.exit_code === 'number' ? item.exit_code !== 0 : false,
+        });
+      }
+    } else if (itemType === 'file_change' && type === 'item.completed') {
+      events.push({
+        type: 'tool_start',
+        id: itemId,
+        name: 'file_change',
+        input: safeJsonStringify(item.changes ?? item),
+      });
+      events.push({
+        type: 'tool_end',
+        id: itemId,
+        output: typeof item.status === 'string' ? item.status : 'applied',
+      });
+    }
+    return events;
+  }
+
+  if (type === 'turn.completed') {
+    const u = obj.usage as Record<string, unknown> | undefined;
+    if (u) {
+      events.push({
+        type: 'usage',
+        usage: {
+          inputTokens: typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
+          outputTokens: typeof u.output_tokens === 'number' ? u.output_tokens : undefined,
+        },
+      });
+    }
+    return events;
+  }
+
+  if (type === 'error' || type === 'turn.failed') {
+    const errObj = obj.error as Record<string, unknown> | undefined;
+    const message =
+      typeof obj.message === 'string'
+        ? obj.message
+        : typeof errObj?.message === 'string'
+          ? errObj.message
+          : safeJsonStringify(obj);
+    events.push({ type: 'error', message });
+  }
+
+  return events;
+}
+
+export const codexAdapter: CliAdapter = {
+  id: 'codex',
+  buildInvocation(opts: CliRunOptions) {
+    const args: string[] = [
+      'exec',
+      '--json',
+      '--skip-git-repo-check',
+      '-C',
+      opts.cwd,
+      '-s',
+      opts.accessMode === 'workspace-write' ? 'workspace-write' : 'read-only',
+    ];
+
+    if (opts.model?.trim()) {
+      args.push('-m', opts.model.trim());
+    }
+
+    // Read full prompt from stdin
+    args.push('-');
+
+    const fullPrompt = opts.systemPrompt?.trim()
+      ? `[系统角色与约束]\n${opts.systemPrompt.trim()}\n\n[任务与上下文]\n${opts.prompt}`
+      : opts.prompt;
+
+    return {
+      args,
+      stdin: fullPrompt,
+    };
+  },
+  parseLine: parseCodexLine,
+  run(opts: CliRunOptions) {
+    return runJsonlCliAdapter(this, opts);
+  },
+};

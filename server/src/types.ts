@@ -1,0 +1,48 @@
+import type { AgentId, MessageUsage, WorkspaceAccessMode } from '@aioagent/shared';
+
+export type CliStreamEvent =
+  | { type: 'init'; sessionId?: string; model?: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | { type: 'tool_start'; id: string; name: string; input?: string }
+  | { type: 'tool_end'; id: string; name?: string; output?: string; isError?: boolean }
+  | { type: 'usage'; usage: MessageUsage }
+  | { type: 'error'; message: string };
+
+export interface CliRunOptions {
+  prompt: string;
+  systemPrompt?: string;
+  cwd: string;
+  accessMode: WorkspaceAccessMode;
+  model?: string;
+  resumeSessionId?: string;
+  binaryPath: string;
+  signal?: AbortSignal;
+  onEvent: (event: CliStreamEvent) => void;
+}
+
+export interface CliRunResult {
+  content: string;
+  reasoning: string;
+  sessionId?: string;
+  model?: string;
+  usage?: MessageUsage;
+  aborted: boolean;
+  exitCode: number | null;
+  stderr: string;
+}
+
+export interface ParserState {
+  hasStreamedText: boolean;
+  hasEmittedAnyText: boolean;
+  itemTextLengths: Map<string, number>;
+  itemReasoningLengths: Map<string, number>;
+  lastCumulativeText: string;
+}
+
+export interface CliAdapter {
+  id: AgentId;
+  buildInvocation(opts: CliRunOptions): { args: string[]; stdin: string };
+  parseLine(line: string, state: ParserState): CliStreamEvent[];
+  run(opts: CliRunOptions): Promise<CliRunResult>;
+}

@@ -1,0 +1,22 @@
+{
+  "name": "aioagent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local multi-agent workbench aggregating official Codex, Gemini, and Claude CLIs without extra OAuth",
+  "workspaces": [
+    "packages/shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,magenta \"npm run dev -w @aioagent/server\" \"npm run dev -w @aioagent/web\"",
+    "build": "npm run build -w @aioagent/shared && npm run build -w @aioagent/server && npm run build -w @aioagent/web",
+    "test": "npm run test -w @aioagent/server",
+    "start": "npm run start -w @aioagent/server",
+    "typecheck": "npm run typecheck -w @aioagent/shared && npm run typecheck -w @aioagent/server && npm run typecheck -w @aioagent/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}
