@@ -1,4 +1,4 @@
-import { AGENT_CATALOG, type AgentId, type PipelineRun, type Room, type RoomMessage } from '@aioagent/shared';
+import { AGENT_CATALOG, isPipelineMessage, type AgentId, type PipelineRun, type Room, type RoomMessage } from '@aioagent/shared';
 
 const MENTION_REGEX = /@(claude|codex|gemini|agy|all)\b/gi;
 
@@ -26,7 +26,7 @@ export function parseMentions(input: string, enabledParticipants: AgentId[]): Ag
 
 export function formatRecentHistory(messages: RoomMessage[], limit = 12): string {
   const relevant = messages
-    .filter((m) => m.sender !== 'system' && m.status === 'done' && m.content.trim().length > 0)
+    .filter((m) => !isPipelineMessage(m) && m.sender !== 'system' && m.status === 'done' && m.content.trim().length > 0)
     .slice(-limit);
 
   if (relevant.length === 0) return '（暂无历史对话）';

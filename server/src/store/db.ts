@@ -8,6 +8,8 @@ interface PersistedData {
   cliSettings: CliSettings;
 }
 
+type StoredRoom = Omit<Room, 'activeMode'> & { activeMode: Room['activeMode'] | 'compare' };
+
 export class LocalStore {
   private readonly filePath: string;
   private data: PersistedData;
@@ -23,9 +25,14 @@ export class LocalStore {
     }
     try {
       const raw = readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedData>;
+      const parsed = JSON.parse(raw) as Partial<Omit<PersistedData, 'rooms'> & { rooms: StoredRoom[] }>;
       return {
-        rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
+        rooms: Array.isArray(parsed.rooms)
+          ? parsed.rooms.map((room) => ({
+              ...room,
+              activeMode: room.activeMode === 'pipeline' ? 'pipeline' : 'roundtable',
+            }))
+          : [],
         cliSettings: parsed.cliSettings ?? { customPaths: {} },
       };
     } catch {

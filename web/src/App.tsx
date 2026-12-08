@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   FolderOpen,
   GitBranch,
-  Layers,
+  PanelLeft,
   Lock,
   MessageSquare,
   Pencil,
@@ -19,7 +19,6 @@ import type {
 } from '@aioagent/shared';
 import { api, connectWs } from './api';
 import { AgentHealthModal } from './components/AgentHealthModal';
-import { CompareExtensionView } from './components/ExtensionStubs';
 import { PipelineView } from './components/PipelineView';
 import { RoundtableView } from './components/RoundtableView';
 import { Sidebar } from './components/Sidebar';
@@ -34,12 +33,15 @@ export function App() {
   const [healthModalOpen, setHealthModalOpen] = useState(false);
 
   const [runningRooms, setRunningRooms] = useState<Record<string, { running: boolean; phaseLabel?: string }>>({});
-  const [promotedGoal, setPromotedGoal] = useState<string | undefined>(undefined);
+  const [promotedGoal, setPromotedGoal] = useState<{ roomId: string; text: string }>();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState<{ roomId: string; text: string }>();
   const [editingWorkspace, setEditingWorkspace] = useState(false);
   const [workspaceDirDraft, setWorkspaceDirDraft] = useState('');
   const [toastError, setToastError] = useState<string | null>(null);
 
   const activeRoom = rooms.find((r) => r.id === activeRoomId) ?? rooms[0] ?? null;
+  const roomId = activeRoom?.id;
 
   const showError = useCallback((msg: string) => {
     setToastError(msg);
@@ -112,22 +114,7 @@ export function App() {
                     model: event.model ?? m.model,
                   };
                 });
-                // Also mirror live delta into active pipeline step if linked
-                let activePipeline = r.activePipeline;
-                if (activePipeline && event.deltaText) {
-                  const targetMsg = messages.find((m) => m.id === event.messageId);
-                  if (targetMsg?.pipelineStepId) {
-                    activePipeline = {
-                      ...activePipeline,
-                      steps: activePipeline.steps.map((s) =>
-                        s.stepId === targetMsg.pipelineStepId
-                          ? { ...s, output: targetMsg.content }
-                          : s
-                      ),
-                    };
-                  }
-                }
-                return { ...r, messages, activePipeline };
+                return { ...r, messages };
               })
             );
             break;
@@ -217,12 +204,31 @@ export function App() {
     }
   };
 
-  const switchMode = async (mode: OrchestrationMode) => {
-    if (!activeRoom) return;
+  const switchMode = useCallback(async (mode: OrchestrationMode) => {
+    if (!roomId) return;
     try {
-      await api.updateRoom(activeRoom.id, { activeMode: mode });
+      const { room } = await api.updateRoom(roomId, { activeMode: mode });
+      setRooms((prev) => prev.map((r) => r.id === roomId ? { ...r, activeMode: room.activeMode } : r));
     } catch (err) {
       showError(err instanceof Error ? err.message : '切换模式失败');
+    }
+  }, [roomId, showError]);
+
+  const promoteToPipeline = useCallback((text: string) => {
+    if (!roomId) return;
+    setPromotedGoal({ roomId, text });
+    void switchMode('pipeline');
+  }, [roomId, switchMode]);
+
+  const saveRoomName = async () => {
+    if (!renameDraft?.text.trim()) return;
+    const { roomId: id, text } = renameDraft;
+    try {
+      const { room } = await api.updateRoom(id, { title: text.trim() });
+      setRooms((prev) => prev.map((r) => r.id === id ? { ...r, title: room.title } : r));
+      setRenameDraft((current) => current === renameDraft ? undefined : current);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '重命名协作室失败');
     }
   };
 
@@ -246,31 +252,82 @@ export function App() {
   const runState = activeRoom ? runningRooms[activeRoom.id] : undefined;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0b0d12] text-slate-100">
+    <div className="relative flex h-dvh w-full overflow-hidden bg-workbench text-slate-100">
       <Sidebar
         rooms={rooms}
         activeRoomId={activeRoom?.id ?? null}
         agents={agents}
         wsConnected={wsConnected}
-        onSelectRoom={setActiveRoomId}
-        onCreateRoom={() => void handleCreateRoom()}
+        runningRooms={runningRooms}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onSelectRoom={(id) => {
+          setActiveRoomId(id);
+          setSidebarOpen(false);
+          setEditingWorkspace(false);
+          setRenameDraft(undefined);
+        }}
+        onCreateRoom={() => {
+          setSidebarOpen(false);
+          void handleCreateRoom();
+        }}
         onDeleteRoom={(id) => void handleDeleteRoom(id)}
         onOpenHealth={() => setHealthModalOpen(true)}
       />
 
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top Bar */}
         {activeRoom && (
-          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 bg-[#0e1118] px-5 py-3">
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-workbench-line bg-workbench-sidebar px-3 py-3 sm:px-5">
             {/* Mode Switcher */}
-            <div className="flex items-center gap-3">
-              <h1 className="max-w-[200px] truncate text-sm font-semibold text-white">
-                {activeRoom.title}
-              </h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((open) => !open)}
+                aria-label="打开协作室列表"
+                aria-expanded={sidebarOpen}
+                aria-controls="room-sidebar"
+                className="rounded-lg border border-workbench-line p-2 md:hidden"
+              >
+                <PanelLeft className="size-4" />
+              </button>
+              {renameDraft && renameDraft.roomId === activeRoom.id ? (
+                <form className="flex min-w-0 items-center gap-1.5" onSubmit={(event) => {
+                  event.preventDefault();
+                  void saveRoomName();
+                }}>
+                  <input
+                    aria-label="协作室名称"
+                    className="w-36 rounded-md border border-workbench-line bg-workbench px-2 py-1 text-sm"
+                    value={renameDraft.text}
+                    onChange={(e) => setRenameDraft({ roomId: activeRoom.id, text: e.target.value })}
+                    onKeyDown={(e) => { if (e.key === 'Escape') setRenameDraft(undefined); }}
+                    autoFocus
+                  />
+                  <button type="submit" disabled={!renameDraft.text.trim()} className="px-1 text-xs text-indigo-300 disabled:opacity-50">保存</button>
+                  <button type="button" onClick={() => setRenameDraft(undefined)} className="px-1 text-xs text-slate-400">取消</button>
+                </form>
+              ) : (
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h1 className="max-w-44 truncate text-sm font-semibold text-white" title={activeRoom.title}>
+                    {activeRoom.title}
+                  </h1>
+                  <button
+                    type="button"
+                    title="重命名协作室"
+                    aria-label="重命名协作室"
+                    onClick={() => setRenameDraft({ roomId: activeRoom.id, text: activeRoom.title })}
+                    className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-workbench-surface hover:text-white"
+                  >
+                    <Pencil className="size-3.5" />
+                  </button>
+                </div>
+              )}
               <div className="inline-flex rounded-xl border border-slate-800 bg-[#0a0c12] p-0.5 text-xs">
                 <button
                   type="button"
                   onClick={() => void switchMode('roundtable')}
+                  aria-pressed={activeRoom.activeMode === 'roundtable'}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
                     activeRoom.activeMode === 'roundtable'
                       ? 'bg-[#1a2133] text-white shadow-sm'
@@ -283,6 +340,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => void switchMode('pipeline')}
+                  aria-pressed={activeRoom.activeMode === 'pipeline'}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
                     activeRoom.activeMode === 'pipeline'
                       ? 'bg-[#1a2133] text-white shadow-sm'
@@ -292,23 +350,11 @@ export function App() {
                   <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
                   分工流水线
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void switchMode('compare')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                    activeRoom.activeMode === 'compare'
-                      ? 'bg-[#1a2133] text-white shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Layers className="h-3.5 w-3.5 text-amber-400" />
-                  对比 / 扩展
-                </button>
               </div>
             </div>
 
             {/* Workspace Bar */}
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
               {editingWorkspace ? (
                 <div className="flex items-center gap-1.5">
                   <input
@@ -319,7 +365,7 @@ export function App() {
                       if (e.key === 'Enter') void saveWorkspaceDir();
                       if (e.key === 'Escape') setEditingWorkspace(false);
                     }}
-                    className="w-64 rounded-lg border border-indigo-500/60 bg-[#0b0e15] px-2.5 py-1 font-mono text-[11px] text-slate-100 focus:outline-none"
+                    className="w-44 rounded-lg border border-indigo-500/60 bg-workbench px-2.5 py-1 font-mono text-[11px] text-slate-100 sm:w-64"
                     autoFocus
                   />
                   <button
@@ -337,7 +383,7 @@ export function App() {
                     setWorkspaceDirDraft(activeRoom.workspace.directory);
                     setEditingWorkspace(true);
                   }}
-                  className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-slate-800 bg-[#121622] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-slate-700 hover:text-white"
+                  className="inline-flex max-w-44 items-center gap-1.5 rounded-lg border border-workbench-line bg-workbench-surface px-2.5 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-slate-700 hover:text-white sm:max-w-[260px]"
                   title={`工作目录：${activeRoom.workspace.directory}（点击修改）`}
                 >
                   <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -374,7 +420,7 @@ export function App() {
 
         {/* Toast Error */}
         {toastError && (
-          <div className="border-b border-rose-500/30 bg-rose-500/15 px-5 py-2 text-xs text-rose-200">
+          <div role="alert" className="border-b border-rose-500/30 bg-rose-500/15 px-5 py-2 text-xs text-rose-200">
             {toastError}
           </div>
         )}
@@ -384,6 +430,7 @@ export function App() {
           <div className="flex-1 overflow-hidden">
             {activeRoom.activeMode === 'roundtable' ? (
               <RoundtableView
+                key={activeRoom.id}
                 room={activeRoom}
                 agents={agents}
                 running={Boolean(runState?.running)}
@@ -404,24 +451,25 @@ export function App() {
                   await api.clearRoom(activeRoom.id);
                 }}
                 onOpenHealth={() => setHealthModalOpen(true)}
-                onPromoteToPipeline={(text) => {
-                  setPromotedGoal(text);
-                  void switchMode('pipeline');
-                }}
+                onPromoteToPipeline={promoteToPipeline}
               />
-            ) : activeRoom.activeMode === 'pipeline' ? (
+            ) : (
               <PipelineView
+                key={activeRoom.id}
                 room={activeRoom}
                 agents={agents}
                 templates={templates}
                 running={Boolean(runState?.running)}
-                promotedGoal={promotedGoal}
+                promotedGoal={promotedGoal?.roomId === activeRoom.id ? promotedGoal.text : undefined}
                 onClearPromotedGoal={() => setPromotedGoal(undefined)}
+                onPlanPipeline={async (goal) => {
+                  return api.planPipeline(activeRoom.id, goal);
+                }}
                 onStartPipeline={async (body) => {
                   await api.startPipeline(activeRoom.id, body);
                 }}
-                onApproveStep={async (editedOutput) => {
-                  await api.approvePipelineStep(activeRoom.id, editedOutput);
+                onApproveStep={async (approval) => {
+                  await api.approvePipelineStep(activeRoom.id, approval);
                 }}
                 onRetryStep={async (stepIndex, feedback) => {
                   await api.retryPipelineStep(activeRoom.id, stepIndex, feedback);
@@ -431,15 +479,6 @@ export function App() {
                 }}
                 onAbort={async () => {
                   await api.abortRoom(activeRoom.id);
-                }}
-              />
-            ) : (
-              <CompareExtensionView
-                onSwitchToParallelRoundtable={() => {
-                  void api.updateRoom(activeRoom.id, {
-                    activeMode: 'roundtable',
-                    roundtable: { mode: 'parallel' },
-                  });
                 }}
               />
             )}

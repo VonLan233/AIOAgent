@@ -2,7 +2,7 @@ export type AgentId = 'claude' | 'codex' | 'gemini';
 
 export type WorkspaceAccessMode = 'read-only' | 'workspace-write';
 
-export type OrchestrationMode = 'roundtable' | 'pipeline' | 'compare';
+export type OrchestrationMode = 'roundtable' | 'pipeline';
 
 export interface AgentDescriptor {
   id: AgentId;
@@ -53,7 +53,9 @@ export interface RoomMessage {
   roleTag?: string;
   roundNumber?: number;
   roundPhase?: 'position' | 'critique' | 'synthesis' | 'direct' | 'pipeline';
+  topicId?: string;
   pipelineStepId?: string;
+  accessMode?: WorkspaceAccessMode;
   content: string;
   reasoning?: string;
   tools: ToolActivity[];
@@ -64,6 +66,21 @@ export interface RoomMessage {
   usage?: MessageUsage;
   createdAt: string;
   updatedAt: string;
+}
+
+export function isPipelineMessage(message: RoomMessage): boolean {
+  return message.roundPhase === 'pipeline' || Boolean(message.pipelineStepId);
+}
+
+export function isRoundtableReply(message: RoomMessage): boolean {
+  return (
+    !isPipelineMessage(message) &&
+    message.sender !== 'user' &&
+    message.sender !== 'system' &&
+    message.roundPhase !== 'synthesis' &&
+    message.status === 'done' &&
+    Boolean(message.content.trim())
+  );
 }
 
 export interface WorkspaceConfig {
@@ -119,6 +136,13 @@ export interface PipelineRun {
   steps: PipelineStepRun[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PipelineApproval {
+  pipelineId: string;
+  stepId: string;
+  messageId: string;
+  editedOutput?: string;
 }
 
 export interface PipelineTemplate {

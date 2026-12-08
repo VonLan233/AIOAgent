@@ -2,6 +2,7 @@ import type {
   AgentHealth,
   CliSettings,
   OrchestrationMode,
+  PipelineApproval,
   PipelineRun,
   PipelineStepConfig,
   PipelineTemplate,
@@ -78,6 +79,16 @@ export const api = {
   abortRoom: (roomId: string) =>
     request<{ aborted: boolean }>(`/api/rooms/${roomId}/abort`, { method: 'POST', body: '{}' }),
 
+  planPipeline: (roomId: string, goal: string) =>
+    request<{
+      title: string;
+      steps: Array<Omit<PipelineStepConfig, 'id'>>;
+      plannedBy: string;
+    }>(`/api/rooms/${roomId}/pipeline/plan`, {
+      method: 'POST',
+      body: JSON.stringify({ goal }),
+    }),
+
   startPipeline: (
     roomId: string,
     body: {
@@ -92,10 +103,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  approvePipelineStep: (roomId: string, editedOutput?: string) =>
+  approvePipelineStep: (roomId: string, approval: PipelineApproval) =>
     request<{ pipeline: PipelineRun }>(`/api/rooms/${roomId}/pipeline/approve`, {
       method: 'POST',
-      body: JSON.stringify({ editedOutput }),
+      body: JSON.stringify(approval),
     }),
 
   retryPipelineStep: (roomId: string, stepIndex: number, feedback?: string) =>

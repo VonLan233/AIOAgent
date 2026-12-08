@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid';
 import {
   AGENT_CATALOG,
+  type PipelineApproval,
   type PipelineRun,
   type PipelineStepConfig,
   type Room,
@@ -9,10 +10,12 @@ import type { LocalStore } from '../store/db.js';
 import { buildPipelineStepPrompt } from './context.js';
 import type { BroadcastFn, RoundtableEngine, RunControllerManager } from './roundtable.js';
 
+export class PipelineApprovalConflict extends Error {}
+
 export class PipelineEngine {
   constructor(
     private readonly store: LocalStore,
-    private readonly roundtable: RoundtableEngine,
+    private readonly roundtable: Pick<RoundtableEngine, 'executeAgentTurn'>,
     private readonly runs: RunControllerManager,
     private readonly broadcast: BroadcastFn
   ) {}
@@ -65,16 +68,24 @@ export class PipelineEngine {
     return pipeline;
   }
 
-  async approveCurrentStep(roomId: string, editedOutput?: string): Promise<PipelineRun> {
+  async approveCurrentStep(roomId: string, approval: PipelineApproval): Promise<PipelineRun> {
     const room = this.store.getRoom(roomId);
     const pipeline = room?.activePipeline;
-    if (!room || !pipeline) throw new Error('当前协作室没有进行中的流水线');
+    const step = pipeline?.steps[pipeline.currentStepIndex];
+    if (
+      !room ||
+      pipeline?.status !== 'waiting_approval' ||
+      step?.status !== 'waiting_approval' ||
+      pipeline.id !== approval.pipelineId ||
+      step.stepId !== approval.stepId ||
+      !step.messageId ||
+      step.messageId !== approval.messageId
+    ) {
+      throw new PipelineApprovalConflict('待审批交接稿已变更，请刷新并核对当前步骤后再审批。');
+    }
 
-    const step = pipeline.steps[pipeline.currentStepIndex];
-    if (!step) throw new Error('当前步骤索引无效');
-
-    if (editedOutput !== undefined) {
-      step.editedOutput = editedOutput;
+    if (approval.editedOutput !== undefined) {
+      step.editedOutput = approval.editedOutput;
     }
     step.status = 'approved';
     pipeline.updatedAt = new Date().toISOString();
@@ -110,6 +121,9 @@ export class PipelineEngine {
       pipeline.steps[i].output = '';
       pipeline.steps[i].editedOutput = undefined;
       pipeline.steps[i].errorMessage = undefined;
+      pipeline.steps[i].messageId = undefined;
+      pipeline.steps[i].startedAt = undefined;
+      pipeline.steps[i].completedAt = undefined;
     }
     pipeline.currentStepIndex = stepIndex;
     pipeline.status = 'running';
@@ -164,9 +178,11 @@ export class PipelineEngine {
         }
 
         const step = pipeline.steps[i];
+        const messageId = nanoid(12);
         pipeline.currentStepIndex = i;
         pipeline.status = 'running';
         step.status = 'running';
+        step.messageId = messageId;
         step.startedAt = new Date().toISOString();
         step.errorMessage = undefined;
         this.persistAndBroadcast(room, pipeline);
@@ -189,15 +205,16 @@ export class PipelineEngine {
           roleTag: `流水线 ${i + 1}/${pipeline.steps.length} · ${step.title}`,
           roundPhase: 'pipeline',
           pipelineStepId: step.stepId,
+          messageId,
           accessModeOverride: step.accessMode,
           modelOverride: step.model,
           signal,
-          onTextUpdate: (fullText) => {
-            step.output = fullText;
-          },
         });
 
-        step.messageId = message.id;
+        const currentRoom = this.store.getRoom(roomId);
+        if (currentRoom?.activePipeline !== pipeline || step.messageId !== messageId || step.status !== 'running') {
+          return;
+        }
         step.output = message.content;
         step.completedAt = new Date().toISOString();
 
@@ -233,7 +250,9 @@ export class PipelineEngine {
       }
     } finally {
       this.runs.clear(roomId, controller);
-      this.broadcast({ type: 'run:status', roomId, running: false });
+      if (!this.runs.isRunning(roomId)) {
+        this.broadcast({ type: 'run:status', roomId, running: false });
+      }
     }
   }
 

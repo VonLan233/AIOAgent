@@ -1,7 +1,6 @@
 import {
   Activity,
   GitBranch,
-  Layers,
   MessageSquare,
   Plus,
   Sparkles,
@@ -14,6 +13,9 @@ interface SidebarProps {
   activeRoomId: string | null;
   agents: AgentHealth[];
   wsConnected: boolean;
+  runningRooms?: Record<string, { running: boolean; phaseLabel?: string }>;
+  open?: boolean;
+  onClose?: () => void;
   onSelectRoom: (id: string) => void;
   onCreateRoom: () => void;
   onDeleteRoom: (id: string) => void;
@@ -25,13 +27,27 @@ export function Sidebar({
   activeRoomId,
   agents,
   wsConnected,
+  runningRooms,
+  open = false,
+  onClose,
   onSelectRoom,
   onCreateRoom,
   onDeleteRoom,
   onOpenHealth,
 }: SidebarProps) {
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-slate-800/90 bg-[#0e1118]">
+    <>
+      {open && (
+        <div
+          onClick={onClose}
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] lg:hidden"
+        />
+      )}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex h-full w-64 shrink-0 flex-col border-r border-slate-800/90 bg-[#0e1118] transition-transform lg:static lg:translate-x-0 ${
+          open ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
       {/* Logo */}
       <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3.5">
         <div className="flex items-center gap-2.5">
@@ -68,6 +84,7 @@ export function Sidebar({
         </div>
         {rooms.map((room) => {
           const active = room.id === activeRoomId;
+          const isRunning = Boolean(runningRooms?.[room.id]?.running);
           return (
             <div
               key={room.id}
@@ -79,21 +96,20 @@ export function Sidebar({
               }`}
             >
               <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-medium">{room.title}</div>
+                <div className="flex items-center gap-1.5">
+                  {isRunning && (
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-indigo-400" />
+                  )}
+                  <div className="truncate text-xs font-medium">{room.title}</div>
+                </div>
                 <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500">
                   <span className="inline-flex items-center gap-0.5">
                     {room.activeMode === 'pipeline' ? (
                       <GitBranch className="h-2.5 w-2.5 text-emerald-400" />
-                    ) : room.activeMode === 'compare' ? (
-                      <Layers className="h-2.5 w-2.5 text-amber-400" />
                     ) : (
                       <MessageSquare className="h-2.5 w-2.5 text-indigo-400" />
                     )}
-                    {room.activeMode === 'pipeline'
-                      ? '流水线'
-                      : room.activeMode === 'compare'
-                        ? '对比'
-                        : '圆桌'}
+                    {room.activeMode === 'pipeline' ? '流水线' : '圆桌'}
                   </span>
                   <span>·</span>
                   <span>{room.messages.length} 条消息</span>
@@ -151,5 +167,6 @@ export function Sidebar({
         </button>
       </div>
     </aside>
+    </>
   );
 }

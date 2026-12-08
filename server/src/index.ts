@@ -8,16 +8,19 @@ import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import {
   AGENT_CATALOG,
+  isPipelineMessage,
   type AgentId,
   type CliSettings,
   type OrchestrationMode,
+  type PipelineApproval,
   type PipelineStepConfig,
   type RoundtableSettings,
   type ServerWsEvent,
   type WorkspaceConfig,
 } from '@aioagent/shared';
 import { CliRegistry } from './adapters/registry.js';
-import { PipelineEngine } from './orchestrator/pipeline.js';
+import { PipelineApprovalConflict, PipelineEngine } from './orchestrator/pipeline.js';
+import { autoPlanPipeline } from './orchestrator/planner.js';
 import { createRunControllerManager, RoundtableEngine } from './orchestrator/roundtable.js';
 import { PIPELINE_TEMPLATES } from './orchestrator/templates.js';
 import { LocalStore } from './store/db.js';
@@ -142,8 +145,15 @@ async function main() {
     const room = store.getRoom(req.params.id);
     if (!room) return reply.code(404).send({ error: 'Room not found' });
 
-    if (req.body.title !== undefined) room.title = req.body.title.trim() || room.title;
-    if (req.body.activeMode) room.activeMode = req.body.activeMode;
+    const { title, activeMode } = req.body;
+    if (title !== undefined && typeof title !== 'string') {
+      return reply.code(400).send({ error: '协作室名称必须是文本。' });
+    }
+    if (activeMode !== undefined && activeMode !== 'roundtable' && activeMode !== 'pipeline') {
+      return reply.code(400).send({ error: '无效的协作模式。' });
+    }
+    if (title !== undefined) room.title = title.trim() || room.title;
+    if (activeMode) room.activeMode = activeMode;
     if (req.body.workspace) {
       room.workspace = { ...room.workspace, ...req.body.workspace };
     }
@@ -173,8 +183,10 @@ async function main() {
   app.post<{ Params: { id: string } }>('/api/rooms/:id/clear', async (req, reply) => {
     const room = store.getRoom(req.params.id);
     if (!room) return reply.code(404).send({ error: 'Room not found' });
-    runManager.abort(room.id);
-    room.messages = [];
+    if (runManager.isRunning(room.id)) {
+      return reply.code(409).send({ error: '请等待当前运行结束后再清空圆桌记录。' });
+    }
+    room.messages = room.messages.filter(isPipelineMessage);
     store.saveRoom(room);
     broadcast({ type: 'room:updated', room });
     return { room };
@@ -228,6 +240,25 @@ async function main() {
     return { aborted };
   });
 
+  // AI Auto-Plan pipeline steps from a goal or roundtable summary
+  app.post<{ Params: { id: string }; Body: { goal: string } }>(
+    '/api/rooms/:id/pipeline/plan',
+    async (req, reply) => {
+      const room = store.getRoom(req.params.id);
+      if (!room) return reply.code(404).send({ error: 'Room not found' });
+      const goal = req.body?.goal?.trim();
+      if (!goal) return reply.code(400).send({ error: '请先输入任务目标再自动分工' });
+
+      const plan = await autoPlanPipeline({
+        room,
+        goal,
+        registry,
+        cliSettings: store.getCliSettings(),
+      });
+      return plan;
+    }
+  );
+
   // Pipeline start / approve / retry / skip
   app.post<{
     Params: { id: string };
@@ -246,14 +277,30 @@ async function main() {
     }
   });
 
-  app.post<{ Params: { id: string }; Body: { editedOutput?: string } }>(
+  app.post<{ Params: { id: string }; Body: Partial<PipelineApproval> }>(
     '/api/rooms/:id/pipeline/approve',
     async (req, reply) => {
+      if (!store.getRoom(req.params.id)) return reply.code(404).send({ error: 'Room not found' });
+      const { pipelineId, stepId, messageId, editedOutput } = req.body ?? {};
+      if (!pipelineId || !stepId || !messageId) {
+        return reply.code(409).send({ error: '缺少待审批交接稿的标识，请刷新页面后重试。' });
+      }
+      if (editedOutput !== undefined && typeof editedOutput !== 'string') {
+        return reply.code(400).send({ error: '编辑后的交接稿必须是文本。' });
+      }
       try {
-        const pipeline = await pipelineEngine.approveCurrentStep(req.params.id, req.body?.editedOutput);
+        const pipeline = await pipelineEngine.approveCurrentStep(req.params.id, {
+          pipelineId,
+          stepId,
+          messageId,
+          editedOutput,
+        });
         return { pipeline };
       } catch (err) {
-        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof PipelineApprovalConflict) {
+          return reply.code(409).send({ error: err.message });
+        }
+        throw err;
       }
     }
   );

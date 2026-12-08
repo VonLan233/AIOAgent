@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid';
 import {
   AGENT_CATALOG,
+  isRoundtableReply,
   type AgentId,
   type Room,
   type RoomMessage,
@@ -73,25 +74,29 @@ export class RoundtableEngine {
     roleTag: string;
     roundNumber?: number;
     roundPhase: RoomMessage['roundPhase'];
+    topicId?: string;
     pipelineStepId?: string;
+    messageId?: string;
     accessModeOverride?: Room['workspace']['accessMode'];
     modelOverride?: string;
     signal: AbortSignal;
-    onTextUpdate?: (fullText: string) => void;
   }): Promise<RoomMessage> {
     const { room, agentId } = params;
     const descriptor = AGENT_CATALOG[agentId];
     const now = new Date().toISOString();
+    const accessMode = params.accessModeOverride ?? room.workspace.accessMode;
 
     const message: RoomMessage = {
-      id: nanoid(12),
+      id: params.messageId ?? nanoid(12),
       roomId: room.id,
       sender: agentId,
       senderLabel: descriptor.name,
       roleTag: params.roleTag,
       roundNumber: params.roundNumber,
       roundPhase: params.roundPhase,
+      topicId: params.topicId,
       pipelineStepId: params.pipelineStepId,
+      accessMode,
       content: '',
       reasoning: '',
       tools: [],
@@ -125,7 +130,7 @@ export class RoundtableEngine {
         prompt: params.prompt,
         systemPrompt: params.systemPrompt,
         cwd: room.workspace.directory,
-        accessMode: params.accessModeOverride ?? room.workspace.accessMode,
+        accessMode,
         model,
         binaryPath: health.binaryPath,
         signal: params.signal,
@@ -144,7 +149,6 @@ export class RoundtableEngine {
           } else if (ev.type === 'text_delta') {
             message.content += ev.text;
             message.updatedAt = new Date().toISOString();
-            params.onTextUpdate?.(message.content);
             this.broadcast({
               type: 'message:delta',
               roomId: room.id,
@@ -253,6 +257,8 @@ export class RoundtableEngine {
     const mode = overrideMode ?? room.roundtable.mode;
 
     try {
+      if (signal.aborted) return;
+
       // Case 1: Explicit subset @mention (e.g. `@claude ...` or `@claude @codex ...`, NOT `@all`)
       const isSubsetMention =
         mentions.length > 0 &&
@@ -277,6 +283,7 @@ export class RoundtableEngine {
               systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'direct'),
               roleTag: '定向回应',
               roundPhase: 'direct',
+              topicId: userMessage.id,
               signal,
             })
           )
@@ -292,6 +299,7 @@ export class RoundtableEngine {
       if (activeParticipants.length === 0) {
         this.postSystemNote(
           room,
+          userMessage.id,
           `当前选中的参与模型（${targetPool.join(', ')}）均未在本机检测到官方 CLI，请先在左下角「本地官方 CLI 状态」中检查安装与登录状态。`
         );
         return;
@@ -300,6 +308,7 @@ export class RoundtableEngine {
       if (missingParticipants.length > 0) {
         this.postSystemNote(
           room,
+          userMessage.id,
           `已自动跳过未安装的 CLI：${missingParticipants.map((id) => AGENT_CATALOG[id].name).join('、')}。本次由 ${activeParticipants.map((id) => AGENT_CATALOG[id].name).join('、')} 参与讨论。`
         );
       }
@@ -322,6 +331,7 @@ export class RoundtableEngine {
               roleTag: '并行视角',
               roundNumber: 1,
               roundPhase: 'direct',
+              topicId: userMessage.id,
               signal,
             })
           )
@@ -349,6 +359,7 @@ export class RoundtableEngine {
             roleTag: '第 1 轮 · 独立立场',
             roundNumber: 1,
             roundPhase: 'position',
+            topicId: userMessage.id,
             signal,
           })
         )
@@ -382,6 +393,7 @@ export class RoundtableEngine {
               roleTag: '第 2 轮 · 交叉互评',
               roundNumber: 2,
               roundPhase: 'critique',
+              topicId: userMessage.id,
               signal,
             })
           )
@@ -415,11 +427,14 @@ export class RoundtableEngine {
         roleTag: `第 ${finalRoundNum} 轮 · 主持人综合方案`,
         roundNumber: finalRoundNum,
         roundPhase: 'synthesis',
+        topicId: userMessage.id,
         signal,
       });
     } finally {
       this.runs.clear(room.id, controller);
-      this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+      if (!this.runs.isRunning(room.id)) {
+        this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+      }
     }
   }
 
@@ -441,16 +456,11 @@ export class RoundtableEngine {
       throw new Error('当前还没有可汇总的讨论记录');
     }
 
-    const userPrompt = room.messages[lastUserIdx].content;
+    const topic = room.messages[lastUserIdx];
     const repliesAfterUser = room.messages
       .slice(lastUserIdx + 1)
       .filter(
-        (m) =>
-          m.sender !== 'user' &&
-          m.sender !== 'system' &&
-          m.roundPhase !== 'synthesis' &&
-          m.status === 'done' &&
-          m.content.trim().length > 0
+        (m) => (!m.topicId || m.topicId === topic.id) && isRoundtableReply(m)
       );
 
     if (repliesAfterUser.length === 0) {
@@ -464,20 +474,18 @@ export class RoundtableEngine {
       .filter((m) => m.roundPhase === 'critique')
       .map((m) => ({ agentId: m.sender as AgentId, content: m.content }));
 
-    const healthList = await this.registry.checkAll(this.store.getCliSettings());
-    const readyIds = new Set(healthList.filter((h) => h.installed).map((h) => h.id));
-    const moderator = readyIds.has(room.roundtable.moderator)
-      ? room.roundtable.moderator
-      : Array.from(readyIds)[0];
-
-    if (!moderator) {
-      throw new Error('没有可用的主持人 CLI');
-    }
-
     const controller = this.runs.create(room.id);
     const signal = controller.signal;
 
     try {
+      const healthList = await this.registry.checkAll(this.store.getCliSettings());
+      if (signal.aborted) return;
+      const readyIds = new Set(healthList.filter((h) => h.installed).map((h) => h.id));
+      const moderator = readyIds.has(room.roundtable.moderator)
+        ? room.roundtable.moderator
+        : Array.from(readyIds)[0];
+      if (!moderator) throw new Error('没有可用的主持人 CLI');
+
       this.broadcast({
         type: 'run:status',
         roomId: room.id,
@@ -488,25 +496,29 @@ export class RoundtableEngine {
       await this.executeAgentTurn({
         room,
         agentId: moderator,
-        prompt: buildSynthesisPrompt(userPrompt, r1.length > 0 ? r1 : r2, r1.length > 0 ? r2 : []),
+        prompt: buildSynthesisPrompt(topic.content, r1.length > 0 ? r1 : r2, r1.length > 0 ? r2 : []),
         systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
         roleTag: '主持人综合方案',
         roundPhase: 'synthesis',
+        topicId: topic.id,
         signal,
       });
     } finally {
       this.runs.clear(room.id, controller);
-      this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+      if (!this.runs.isRunning(room.id)) {
+        this.broadcast({ type: 'run:status', roomId: room.id, running: false });
+      }
     }
   }
 
-  private postSystemNote(room: Room, content: string): void {
+  private postSystemNote(room: Room, topicId: string, content: string): void {
     const now = new Date().toISOString();
     const msg: RoomMessage = {
       id: nanoid(12),
       roomId: room.id,
       sender: 'system',
       senderLabel: '工作台调度器',
+      topicId,
       content,
       tools: [],
       status: 'done',
