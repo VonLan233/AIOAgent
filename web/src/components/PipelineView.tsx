@@ -1,6 +1,4 @@
-import { useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useEffect, useState, type CSSProperties } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -13,6 +11,7 @@ import {
   FastForward,
   GitBranch,
   Loader2,
+  MessageSquare,
   PenTool,
   Play,
   Plus,
@@ -34,6 +33,7 @@ import {
   type Room,
   type WorkspaceAccessMode,
 } from '@aioagent/shared';
+import { Markdown } from './MessageCard';
 
 interface PipelineViewProps {
   room: Room;
@@ -57,6 +57,8 @@ interface PipelineViewProps {
   onRetryStep: (stepIndex: number, feedback?: string) => Promise<void>;
   onSkipStep: (stepIndex: number) => Promise<void>;
   onAbort: () => Promise<void>;
+  onFollowUpRoundtable: (params: { sourceTitle: string; conclusion: string }) => Promise<void>;
+  onFollowUpPipeline: (params: { sourceTitle: string; conclusion: string }) => Promise<void>;
 }
 
 interface DraftStep {
@@ -76,12 +78,6 @@ const SHORT_NAME: Record<AgentId, string> = {
   claude: 'Claude',
   codex: 'Codex',
   gemini: 'Gemini',
-};
-
-const AGENT_CHIP_ACTIVE: Record<AgentId, string> = {
-  claude: 'border-[#d97757]/70 bg-[#d97757]/20 text-[#f5b49d]',
-  codex: 'border-[#10a37f]/70 bg-[#10a37f]/20 text-[#6ee7b7]',
-  gemini: 'border-[#4285f4]/70 bg-[#4285f4]/20 text-[#93c5fd]',
 };
 
 function makeStepsFromRaw(
@@ -111,6 +107,8 @@ export function PipelineView({
   onRetryStep,
   onSkipStep,
   onAbort,
+  onFollowUpRoundtable,
+  onFollowUpPipeline,
 }: PipelineViewProps) {
   const healthMap = new Map(agents.map((a) => [a.id, a]));
   const defaultTemplate = templates[0];
@@ -142,6 +140,7 @@ export function PipelineView({
   const [editedOutputDraft, setEditedOutputDraft] = useState('');
   const [retryFeedback, setRetryFeedback] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [branching, setBranching] = useState<'roundtable' | 'pipeline' | null>(null);
 
   useEffect(() => {
     if (steps.length === 0 && templates.length > 0) {
@@ -263,6 +262,41 @@ export function PipelineView({
 
   const pipeline = room.activePipeline;
   const activeStep = pipeline?.steps[selectedStepIdx];
+  const activeStepMessage = activeStep
+    ? [...room.messages]
+        .reverse()
+        .find((m) => (activeStep.messageId && m.id === activeStep.messageId) || m.pipelineStepId === activeStep.stepId)
+    : undefined;
+
+  // Locate the final review / concluding step with output for follow-up iteration
+  const finalStepWithOutput = pipeline
+    ? [...pipeline.steps]
+        .reverse()
+        .find((s) => s.status !== 'skipped' && (s.editedOutput ?? s.output).trim().length > 0)
+    : undefined;
+  const activeStepOutput = (activeStep?.editedOutput ?? activeStep?.output ?? '').trim();
+  const finalConclusion = (
+    finalStepWithOutput?.editedOutput ??
+    finalStepWithOutput?.output ??
+    ''
+  ).trim();
+
+  const triggerFollowUp = async (target: 'roundtable' | 'pipeline', customConclusion?: string) => {
+    if (!pipeline || branching) return;
+    const conclusion = (customConclusion ?? finalConclusion).trim();
+    if (!conclusion) return;
+    setBranching(target);
+    try {
+      const payload = { sourceTitle: pipeline.title, conclusion };
+      if (target === 'roundtable') {
+        await onFollowUpRoundtable(payload);
+      } else {
+        await onFollowUpPipeline(payload);
+      }
+    } finally {
+      setBranching(null);
+    }
+  };
   const isWaitingHere =
     pipeline?.status === 'waiting_approval' &&
     pipeline.currentStepIndex === selectedStepIdx &&
@@ -300,15 +334,15 @@ export function PipelineView({
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Top Sub-header */}
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0f131c] px-5 py-2.5">
-        <div className="inline-flex rounded-lg border border-slate-800 bg-[#0b0e15] p-0.5 text-xs">
+      <div className="flex items-center justify-between border-b border-line bg-surface px-5 py-2.5">
+        <div className="inline-flex rounded-md border border-line bg-bg p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setViewMode('builder')}
             className={`rounded-md px-3 py-1 font-medium transition ${
               viewMode === 'builder'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-400 hover:text-white'
+                ? 'bg-raised text-fg'
+                : 'text-fg-muted hover:text-fg'
             }`}
           >
             快速安排分工
@@ -319,14 +353,14 @@ export function PipelineView({
             disabled={!pipeline}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition disabled:opacity-40 ${
               viewMode === 'run'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-400 hover:text-white'
+                ? 'bg-raised text-fg'
+                : 'text-fg-muted hover:text-fg'
             }`}
           >
             <GitBranch className="h-3.5 w-3.5" />
             进度与确认
             {pipeline?.status === 'waiting_approval' && (
-              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+              <span className="h-2 w-2 animate-pulse motion-reduce:animate-none rounded-full bg-warn" />
             )}
           </button>
         </div>
@@ -335,9 +369,9 @@ export function PipelineView({
           <button
             type="button"
             onClick={onAbort}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+            className="inline-flex items-center gap-1.5 rounded-md border border-err/40 bg-err/10 px-3 py-1 text-xs font-medium text-fg hover:bg-err/20"
           >
-            <Square className="h-3 w-3 fill-current" />
+            <Square className="h-3 w-3 fill-current text-err" />
             停止执行
           </button>
         )}
@@ -348,15 +382,15 @@ export function PipelineView({
         <div className="flex-1 overflow-y-auto px-5 py-5">
           <div className="mx-auto max-w-5xl space-y-5">
             {fromRoundtableNotice && (
-              <div className="flex items-center justify-between rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
+              <div className="flex items-center justify-between rounded-md border border-line bg-raised px-4 py-2.5 text-xs text-fg-muted">
                 <span className="inline-flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-indigo-400" />
+                  <Sparkles className="h-4 w-4 text-fg-muted" />
                   已自动带入圆桌讨论结论，正在为你智能排好分工步骤，确认后直接点底部「一键启动」即可。
                 </span>
                 <button
                   type="button"
                   onClick={() => setFromRoundtableNotice(false)}
-                  className="text-[11px] text-indigo-300 hover:text-white"
+                  className="text-[11px] text-fg-muted hover:text-fg"
                 >
                   知道了
                 </button>
@@ -364,22 +398,22 @@ export function PipelineView({
             )}
 
             {/* Step 1: Plain-language Goal + 1-click Scenarios + AI Auto-Plan */}
-            <section className="rounded-2xl border border-slate-800 bg-[#121622] p-5">
+            <section className="rounded-md border border-line bg-surface p-5">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">
+                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-raised text-xs font-bold text-fg">
                     1
                   </span>
-                  <h2 className="text-sm font-semibold text-white">你想让三个模型合力完成什么？</h2>
+                  <h2 className="text-sm font-semibold text-fg">你想让三个模型合力完成什么？</h2>
                 </div>
                 <button
                   type="button"
                   onClick={() => void runAutoPlan(goal)}
                   disabled={!goal.trim() || planning || running}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/50 bg-indigo-600/20 px-3.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-600/35 hover:text-white disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-fg-subtle bg-raised px-3.5 py-1.5 text-xs font-medium text-fg-muted transition hover:bg-line hover:text-fg disabled:opacity-40"
                 >
                   {planning ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
                   ) : (
                     <Wand2 className="h-3.5 w-3.5" />
                   )}
@@ -392,12 +426,12 @@ export function PipelineView({
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
                 placeholder="用大白话写下目标即可，例如：「按刚才圆桌的暗色方案重新整理这个工作台的 UI」或「给项目加上三栏对比视图」…"
-                className="w-full rounded-xl border border-slate-700/80 bg-[#0b0e16] p-3.5 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-md border border-line bg-bg p-3.5 text-sm leading-relaxed text-fg placeholder:text-fg-muted focus:border-fg-muted focus:outline-none"
               />
 
               {/* Quick Scenario Chips */}
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="text-[11px] text-slate-500">或一键套用常见场景：</span>
+                <span className="text-[11px] text-fg-muted">或一键套用常见场景：</span>
                 {templates.map((tpl) => {
                   const active = selectedTemplateId === tpl.id;
                   return (
@@ -405,10 +439,10 @@ export function PipelineView({
                       key={tpl.id}
                       type="button"
                       onClick={() => applyTemplate(tpl)}
-                      className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition ${
                         active
-                          ? 'border-indigo-500/70 bg-indigo-500/15 text-white'
-                          : 'border-slate-800 bg-[#0d1018] text-slate-300 hover:border-slate-700 hover:text-white'
+                          ? 'border-fg-subtle bg-raised text-fg'
+                          : 'border-line bg-bg text-fg-muted hover:border-fg-subtle hover:text-fg'
                       }`}
                       title={tpl.description}
                     >
@@ -420,17 +454,17 @@ export function PipelineView({
             </section>
 
             {/* Step 2: Visual Horizontal Flow Cards */}
-            <section className="rounded-2xl border border-slate-800 bg-[#121622] p-5">
+            <section className="rounded-md border border-line bg-surface p-5">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">
+                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-raised text-xs font-bold text-fg">
                     2
                   </span>
-                  <h2 className="text-sm font-semibold text-white">
+                  <h2 className="text-sm font-semibold text-fg">
                     分工流程预览（点卡片上的模型名即可秒换谁来做）
                   </h2>
                   {planBadge && (
-                    <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] text-emerald-300">
+                    <span className="rounded-md bg-ok/15 px-2.5 py-0.5 text-[11px] text-ok">
                       {planBadge}
                     </span>
                   )}
@@ -439,10 +473,10 @@ export function PipelineView({
                 <button
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition ${
                     showAdvanced
-                      ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
-                      : 'border-slate-800 bg-[#0d1018] text-slate-400 hover:text-white'
+                      ? 'border-fg-subtle bg-raised text-fg-muted'
+                      : 'border-line bg-bg text-fg-muted hover:text-fg'
                   }`}
                 >
                   <SlidersHorizontal className="h-3 w-3" />
@@ -451,8 +485,8 @@ export function PipelineView({
               </div>
 
               {planning ? (
-                <div className="flex h-36 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-indigo-500/40 bg-[#0d1018] text-xs text-indigo-300">
-                  <Loader2 className="h-5 w-5 animate-spin" />
+                <div className="flex h-36 flex-col items-center justify-center gap-2 rounded-md border border-dashed border-fg-subtle bg-bg text-xs text-fg-muted">
+                  <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" />
                   <span>正在根据你的目标自动拆解步骤并匹配最合适的模型…</span>
                 </div>
               ) : (
@@ -465,12 +499,12 @@ export function PipelineView({
 
                     return (
                       <div key={step.localId} className="relative flex items-stretch">
-                        <div className="flex w-full flex-col justify-between rounded-2xl border border-slate-800 bg-[#0d1018] p-4 transition hover:border-slate-700">
+                        <div className="flex w-full flex-col justify-between rounded-md border border-line bg-bg p-4 transition hover:border-fg-subtle">
                           <div>
                             {/* Header */}
                             <div className="flex items-start justify-between gap-2">
                               <div className="flex items-center gap-2">
-                                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-800 text-[11px] font-bold text-slate-300">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-raised text-[11px] font-bold text-fg-muted">
                                   {idx + 1}
                                 </span>
                                 {showAdvanced ? (
@@ -478,10 +512,10 @@ export function PipelineView({
                                     type="text"
                                     value={step.title}
                                     onChange={(e) => updateStep(idx, { title: e.target.value })}
-                                    className="w-full rounded border border-slate-700 bg-[#121622] px-2 py-0.5 text-xs font-semibold text-white focus:border-indigo-500 focus:outline-none"
+                                    className="w-full rounded-md border border-line bg-surface px-2 py-0.5 text-xs font-semibold text-fg focus:border-fg-muted focus:outline-none"
                                   />
                                 ) : (
-                                  <span className="text-xs font-semibold text-white">
+                                  <span className="text-xs font-semibold text-fg">
                                     {step.title}
                                   </span>
                                 )}
@@ -501,8 +535,8 @@ export function PipelineView({
                                 }
                                 className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
                                   effectiveAccess === 'workspace-write'
-                                    ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                                    : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                                    ? 'bg-warn/15 text-warn hover:bg-warn/25'
+                                    : 'bg-raised text-fg-muted hover:text-fg'
                                 } disabled:opacity-60`}
                                 title="点击切换该步骤是否允许修改工作区代码"
                               >
@@ -530,10 +564,11 @@ export function PipelineView({
                                     key={aid}
                                     type="button"
                                     onClick={() => updateStep(idx, { agentId: aid })}
-                                    className={`flex-1 rounded-lg border py-1 text-[11px] font-medium transition ${
+                                    style={{ '--agent': AGENT_CATALOG[aid].accentColor } as CSSProperties}
+                                    className={`flex-1 rounded-md border py-1 text-[11px] font-medium transition ${
                                       selected
-                                        ? AGENT_CHIP_ACTIVE[aid]
-                                        : 'border-slate-800 bg-[#121622] text-slate-500 hover:border-slate-700 hover:text-slate-300'
+                                        ? 'border-(--agent) bg-raised text-(--agent)'
+                                        : 'border-line bg-surface text-fg-muted hover:border-fg-subtle hover:text-fg'
                                     }`}
                                     title={
                                       installed
@@ -548,7 +583,7 @@ export function PipelineView({
                             </div>
 
                             {missing && (
-                              <div className="mt-2 flex items-center gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-300">
+                              <div className="mt-2 flex items-center gap-1.5 rounded-md bg-warn/10 px-2.5 py-1 text-[10px] text-warn">
                                 <AlertTriangle className="h-3 w-3 shrink-0" />
                                 该 CLI 未安装，点上方按钮改派其他模型
                               </div>
@@ -560,10 +595,10 @@ export function PipelineView({
                                 rows={3}
                                 value={step.rolePrompt}
                                 onChange={(e) => updateStep(idx, { rolePrompt: e.target.value })}
-                                className="mt-2.5 w-full rounded-lg border border-slate-800 bg-[#121622] p-2 text-[11px] leading-relaxed text-slate-200 focus:border-indigo-500 focus:outline-none"
+                                className="mt-2.5 w-full rounded-md border border-line bg-surface p-2 text-[11px] leading-relaxed text-fg focus:border-fg-muted focus:outline-none"
                               />
                             ) : (
-                              <p className="mt-2.5 line-clamp-3 text-[11px] leading-relaxed text-slate-400">
+                              <p className="mt-2.5 line-clamp-3 text-[11px] leading-relaxed text-fg-muted">
                                 {step.rolePrompt}
                               </p>
                             )}
@@ -571,13 +606,13 @@ export function PipelineView({
 
                           {/* Advanced reorder/delete footer */}
                           {showAdvanced && (
-                            <div className="mt-3 flex items-center justify-between border-t border-slate-800/80 pt-2">
+                            <div className="mt-3 flex items-center justify-between border-t border-line pt-2">
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
                                   onClick={() => moveStep(idx, -1)}
                                   disabled={idx === 0}
-                                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-30"
+                                  className="rounded-md p-1 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-30"
                                   title="往前移"
                                 >
                                   <ArrowUp className="h-3 w-3" />
@@ -586,7 +621,7 @@ export function PipelineView({
                                   type="button"
                                   onClick={() => moveStep(idx, 1)}
                                   disabled={idx === steps.length - 1}
-                                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-30"
+                                  className="rounded-md p-1 text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-30"
                                   title="往后移"
                                 >
                                   <ArrowDown className="h-3 w-3" />
@@ -598,7 +633,7 @@ export function PipelineView({
                                   onClick={() =>
                                     setSteps((prev) => prev.filter((_, i) => i !== idx))
                                   }
-                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-rose-400 hover:bg-rose-500/15"
+                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-err hover:bg-err/15 hover:text-fg"
                                 >
                                   <Trash2 className="h-3 w-3" />
                                   删除
@@ -609,7 +644,7 @@ export function PipelineView({
                         </div>
 
                         {idx < steps.length - 1 && (
-                          <div className="hidden items-center pl-2 text-slate-600 md:flex">
+                          <div className="hidden items-center pl-2 text-fg-subtle md:flex">
                             <ArrowRight className="h-4 w-4" />
                           </div>
                         )}
@@ -625,13 +660,13 @@ export function PipelineView({
                     type="text"
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    className="w-60 rounded-lg border border-slate-800 bg-[#0b0e16] px-2.5 py-1 text-xs text-slate-300 focus:border-indigo-500 focus:outline-none"
+                    className="w-60 rounded-md border border-line bg-bg px-2.5 py-1 text-xs text-fg-muted focus:border-fg-muted focus:outline-none"
                     placeholder="流水线名称"
                   />
                   <button
                     type="button"
                     onClick={addStep}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-raised px-3 py-1.5 text-xs text-fg hover:bg-line"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     增加一步
@@ -641,9 +676,9 @@ export function PipelineView({
             </section>
 
             {/* Step 3: Global Execution Policy + 1-Click Launch */}
-            <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-[#121622] px-5 py-4">
+            <section className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-line bg-surface px-5 py-4">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium text-slate-400">执行方式：</span>
+                <span className="text-xs font-medium text-fg-muted">执行方式：</span>
                 {(
                   [
                     {
@@ -668,10 +703,10 @@ export function PipelineView({
                     type="button"
                     onClick={() => setRunPolicy(opt.id)}
                     title={opt.hint}
-                    className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                    className={`rounded-md border px-3 py-1.5 text-xs font-medium transition ${
                       runPolicy === opt.id
-                        ? 'border-indigo-500/70 bg-indigo-500/20 text-white'
-                        : 'border-slate-800 bg-[#0d1018] text-slate-400 hover:text-slate-200'
+                        ? 'border-fg-subtle bg-raised text-fg'
+                        : 'border-line bg-bg text-fg-muted hover:text-fg'
                     }`}
                   >
                     {opt.label}
@@ -683,7 +718,7 @@ export function PipelineView({
                 type="button"
                 onClick={() => void handleLaunch()}
                 disabled={!goal.trim() || steps.length === 0 || submitting || planning || running}
-                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition hover:bg-indigo-500 disabled:opacity-40"
+                className="inline-flex items-center gap-2 rounded-md bg-fg px-6 py-2.5 text-sm font-semibold text-bg transition hover:bg-fg/90 disabled:opacity-40"
               >
                 <Play className="h-4 w-4 fill-current" />
                 {submitting ? '正在启动…' : '一键启动流水线'}
@@ -695,11 +730,11 @@ export function PipelineView({
         /* Live Pipeline Execution & Dead-Simple Approval View */
         <div className="flex flex-1 flex-col overflow-hidden">
           {/* Top Horizontal Stepper */}
-          <div className="border-b border-slate-800/80 bg-[#0e121b] px-5 py-3.5">
+          <div className="border-b border-line bg-surface px-5 py-3.5">
             <div className="mb-2.5 flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <span className="text-xs font-semibold text-white">{pipeline.title}</span>
-                <span className="ml-2 text-[11px] text-slate-500">
+                <span className="text-xs font-semibold text-fg">{pipeline.title}</span>
+                <span className="ml-2 text-[11px] text-fg-muted">
                   {pipeline.status === 'completed'
                     ? '✅ 全部完成'
                     : pipeline.status === 'waiting_approval'
@@ -714,7 +749,7 @@ export function PipelineView({
               <button
                 type="button"
                 onClick={() => setViewMode('builder')}
-                className="rounded-lg border border-slate-800 bg-[#131824] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                className="rounded-md border border-line bg-raised px-2.5 py-1 text-[11px] text-fg-muted hover:text-fg"
               >
                 发起新任务
               </button>
@@ -731,18 +766,19 @@ export function PipelineView({
                         setSelectedStepIdx(idx);
                         setIsEditingOutput(false);
                       }}
-                      className={`flex min-w-[180px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition ${
+                      style={{ '--agent': AGENT_CATALOG[s.agentId].accentColor } as CSSProperties}
+                      className={`flex min-w-[180px] items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition ${
                         selected
-                          ? 'border-indigo-500/70 bg-indigo-500/15'
-                          : 'border-slate-800 bg-[#131824] hover:border-slate-700'
+                          ? 'border-(--agent) bg-raised'
+                          : 'border-line bg-raised hover:border-fg-subtle'
                       }`}
                     >
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-white">
+                        <div className="truncate text-xs font-semibold text-fg">
                           {idx + 1}. {s.title}
                         </div>
-                        <div className="mt-0.5 text-[10px] text-slate-400">
-                          {SHORT_NAME[s.agentId]} ·{' '}
+                        <div className="mt-0.5 text-[10px] text-fg-muted">
+                          <span className="text-(--agent)">{SHORT_NAME[s.agentId]}</span> ·{' '}
                           {s.status === 'pending'
                             ? '排队中'
                             : s.status === 'running'
@@ -757,20 +793,20 @@ export function PipelineView({
                         </div>
                       </div>
                       {s.status === 'running' && (
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none text-fg-muted" />
                       )}
                       {s.status === 'approved' && (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" />
                       )}
                       {s.status === 'waiting_approval' && (
-                        <Clock className="h-4 w-4 shrink-0 text-amber-400" />
+                        <Clock className="h-4 w-4 shrink-0 text-warn" />
                       )}
                       {s.status === 'error' && (
-                        <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+                        <ShieldAlert className="h-4 w-4 shrink-0 text-err" />
                       )}
                     </button>
                     {idx < pipeline.steps.length - 1 && (
-                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-600" />
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
                     )}
                   </div>
                 );
@@ -783,10 +819,100 @@ export function PipelineView({
             <>
               <div className="flex-1 overflow-y-auto p-5">
                 <div className="mx-auto max-w-4xl">
-                  {activeStep.errorMessage && (
-                    <div className="mb-4 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
-                      <div className="font-semibold text-rose-300">步骤执行出错</div>
-                      <div className="mt-1 font-mono text-[11px]">{activeStep.errorMessage}</div>
+                  {/* Follow-up Iteration Banner based on Final Review Conclusion */}
+                  {pipeline.status === 'completed' && finalConclusion && (
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-ok/35 bg-surface px-4 py-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" />
+                          <span>流水线已完成 · 可直接基于最终审查结论发起下一轮迭代</span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-fg-muted">
+                          将自动保留当前历史记录，并以「{finalStepWithOutput?.title}」的结论创建新协作室
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void triggerFollowUp('roundtable')}
+                          disabled={running || branching !== null}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-line disabled:opacity-40"
+                        >
+                          {branching === 'roundtable' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <MessageSquare className="h-3.5 w-3.5" />
+                          )}
+                          基于结论发起新圆桌
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void triggerFollowUp('pipeline')}
+                          disabled={running || branching !== null}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-fg px-3.5 py-1.5 text-xs font-semibold text-bg hover:bg-fg/90 disabled:opacity-40"
+                        >
+                          {branching === 'pipeline' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <GitBranch className="h-3.5 w-3.5" />
+                          )}
+                          基于结论发起新流水线
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {(activeStep.errorMessage || activeStepMessage?.errorMessage) && (
+                    <div className="mb-4 rounded-md border border-err/35 bg-surface p-3 text-xs text-fg">
+                      <div className="font-semibold text-err">步骤执行出错</div>
+                      <div className="mt-1 font-mono text-[11px]">
+                        {activeStep.errorMessage || activeStepMessage?.errorMessage}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live CLI Tool Activity Feed */}
+                  {activeStepMessage && activeStepMessage.tools.length > 0 && (
+                    <div className="mb-4 rounded-md border border-line bg-surface p-3">
+                      <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                        <span>
+                          实时工具动态（{activeStepMessage.tools.length} 次操作）
+                        </span>
+                        {activeStep.status === 'running' && (
+                          <span className="inline-flex items-center gap-1 text-fg">
+                            <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+                            执行中
+                          </span>
+                        )}
+                      </div>
+                      <div className="max-h-44 space-y-1.5 overflow-y-auto font-mono text-[11px]">
+                        {activeStepMessage.tools.slice(-10).map((tool) => (
+                          <div
+                            key={tool.id}
+                            className="flex items-start justify-between gap-2 rounded bg-bg px-2.5 py-1.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="font-semibold text-fg">{tool.name}</span>
+                              {tool.input && (
+                                <span className="ml-2 break-all text-fg-muted">
+                                  {tool.input.length > 140 ? `${tool.input.slice(0, 140)}…` : tool.input}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 ${
+                                tool.status === 'error'
+                                  ? 'text-err'
+                                  : tool.status === 'running'
+                                    ? 'text-warn'
+                                    : 'text-ok'
+                              }`}
+                            >
+                              {tool.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -795,21 +921,23 @@ export function PipelineView({
                       rows={18}
                       value={editedOutputDraft}
                       onChange={(e) => setEditedOutputDraft(e.target.value)}
-                      className="w-full rounded-xl border border-indigo-500/50 bg-[#0b0e16] p-4 font-mono text-xs leading-relaxed text-slate-100 focus:outline-none"
+                      className="w-full rounded-md border border-fg-subtle bg-bg p-4 font-mono text-xs leading-relaxed text-fg focus:outline-none"
                     />
                   ) : activeStep.editedOutput || activeStep.output ? (
-                    <div className="markdown-body rounded-2xl border border-slate-800 bg-[#121620] p-5">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {activeStep.editedOutput ?? activeStep.output}
-                      </ReactMarkdown>
+                    <div className="markdown-body rounded-md border border-line bg-surface p-5">
+                      <Markdown text={activeStep.editedOutput ?? activeStep.output} />
                     </div>
                   ) : (
-                    <div className="flex h-52 items-center justify-center text-xs text-slate-500">
+                    <div className="flex h-52 items-center justify-center text-xs text-fg-muted">
                       {activeStep.status === 'running' ? (
-                        <span className="inline-flex items-center gap-2 text-indigo-300">
-                          <Loader2 className="h-4 w-4 animate-spin" />
+                        <span className="inline-flex items-center gap-2 text-fg-muted">
+                          <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                           {AGENT_CATALOG[activeStep.agentId].name} 正在执行「{activeStep.title}」…
                         </span>
+                      ) : activeStep.status === 'approved' ? (
+                        '该步骤已完成但未返回文本总结（可查看上方工具动态或点「重做本步」）'
+                      ) : activeStep.status === 'error' ? (
+                        '该步骤已中止或失败，可直接点击下方「重做本步」继续'
                       ) : (
                         '等待上一步完成后自动开始'
                       )}
@@ -820,25 +948,50 @@ export function PipelineView({
 
               {/* Simple Bottom Action Bar */}
               {(isWaitingHere || activeStep.status === 'error' || activeStep.status === 'approved') && (
-                <div className="border-t border-slate-800 bg-[#0e121b] px-5 py-3.5">
+                <div className="border-t border-line bg-surface px-5 py-3.5">
                   <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-2">
                     <input
                       type="text"
                       value={retryFeedback}
                       onChange={(e) => setRetryFeedback(e.target.value)}
                       placeholder="不满意？直接输入修改意见，点「重做本步」…"
-                      className="min-w-[220px] flex-1 rounded-xl border border-slate-700/80 bg-[#131824] px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                      className="min-w-[220px] flex-1 rounded-md border border-line bg-raised px-3.5 py-2 text-xs text-fg placeholder:text-fg-muted focus:border-fg-muted focus:outline-none"
                     />
 
                     <button
                       type="button"
                       onClick={() => void handleRetry()}
                       disabled={running || submitting}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-2 text-xs font-medium text-fg hover:bg-line disabled:opacity-40"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       重做本步
                     </button>
+
+                    {!isWaitingHere && activeStepOutput && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void triggerFollowUp('roundtable', activeStepOutput)}
+                          disabled={running || branching !== null}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-2 text-xs font-medium text-fg-muted hover:bg-line hover:text-fg disabled:opacity-40"
+                          title="带着这一步的输出结论，开启一个新的三模型圆桌讨论"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          发起新圆桌
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void triggerFollowUp('pipeline', activeStepOutput)}
+                          disabled={running || branching !== null}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-2 text-xs font-medium text-fg hover:bg-line disabled:opacity-40"
+                          title="带着这一步的输出结论，自动拆解并开启新一轮流水线"
+                        >
+                          <GitBranch className="h-3.5 w-3.5" />
+                          发起新流水线
+                        </button>
+                      </>
+                    )}
 
                     {isWaitingHere && (
                       <>
@@ -850,7 +1003,7 @@ export function PipelineView({
                             }
                             setIsEditingOutput((v) => !v);
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-2 text-xs font-medium text-fg-muted hover:bg-line"
                         >
                           <Edit3 className="h-3.5 w-3.5" />
                           {isEditingOutput ? '完成编辑' : '微调交接稿'}
@@ -860,7 +1013,7 @@ export function PipelineView({
                           type="button"
                           onClick={() => void onSkipStep(selectedStepIdx)}
                           disabled={running || submitting}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-3 py-2 text-xs font-medium text-fg-muted hover:bg-line"
                         >
                           <FastForward className="h-3.5 w-3.5" />
                           跳过
@@ -870,7 +1023,7 @@ export function PipelineView({
                           type="button"
                           onClick={() => void handleApprove()}
                           disabled={running || submitting}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-emerald-600/20 hover:bg-emerald-500 disabled:opacity-40"
+                          className="inline-flex items-center gap-1.5 rounded-md bg-fg px-4 py-2 text-xs font-semibold text-bg hover:bg-fg/90 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           {selectedStepIdx === pipeline.steps.length - 1

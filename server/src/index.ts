@@ -9,6 +9,7 @@ import type { WebSocket } from 'ws';
 import {
   AGENT_CATALOG,
   isPipelineMessage,
+  toRoomSummary,
   type AgentId,
   type CliSettings,
   type OrchestrationMode,
@@ -112,7 +113,8 @@ async function main() {
 
   // Rooms CRUD
   app.get('/api/rooms', async () => {
-    return { rooms: store.listRooms() };
+    // Summaries only: full history is fetched per room via GET /api/rooms/:id
+    return { rooms: store.listRooms().map(toRoomSummary) };
   });
 
   app.post<{ Body: { title?: string; workspaceDir?: string } }>('/api/rooms', async (req) => {
@@ -123,7 +125,7 @@ async function main() {
       workspaceDir: req.body?.workspaceDir || WORKSPACE_ROOT,
       defaultParticipants: ready.length > 0 ? ready : ['claude', 'codex'],
     });
-    broadcast({ type: 'room:updated', room });
+    broadcast({ type: 'room:updated', room: toRoomSummary(room) });
     return { room };
   });
 
@@ -169,8 +171,9 @@ async function main() {
     }
 
     store.saveRoom(room);
-    broadcast({ type: 'room:updated', room });
-    return { room };
+    const summary = toRoomSummary(room);
+    broadcast({ type: 'room:updated', room: summary });
+    return { room: summary };
   });
 
   app.delete<{ Params: { id: string } }>('/api/rooms/:id', async (req) => {
@@ -188,7 +191,8 @@ async function main() {
     }
     room.messages = room.messages.filter(isPipelineMessage);
     store.saveRoom(room);
-    broadcast({ type: 'room:updated', room });
+    broadcast({ type: 'room:updated', room: toRoomSummary(room) });
+    // The caller gets the remaining (pipeline) messages to replace its local history
     return { room };
   });
 

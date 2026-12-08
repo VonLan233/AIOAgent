@@ -1,20 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   AtSign,
   Loader2,
   Send,
   Sparkles,
   Square,
   Trash2,
-  Users,
-  Zap,
 } from 'lucide-react';
 import {
   AGENT_CATALOG,
   type AgentHealth,
   type AgentId,
   type Room,
+  type RoomMessage,
   type RoundtableSettings,
 } from '@aioagent/shared';
 import { MessageCard } from './MessageCard';
@@ -31,9 +31,18 @@ interface RoundtableViewProps {
   onClear: () => Promise<void>;
   onOpenHealth: () => void;
   onPromoteToPipeline: (text: string) => void;
+  prefilledDraft?: { text: string; notice?: string };
+  onClearPrefilledDraft?: () => void;
 }
 
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'gemini'];
+const PHASE_LABELS = {
+  position: '独立立场',
+  critique: '交叉互评',
+  synthesis: '主持人综合',
+  direct: '定向回应',
+  pipeline: '分工流水线',
+} satisfies Record<NonNullable<RoomMessage['roundPhase']>, string>;
 
 export function RoundtableView({
   room,
@@ -47,17 +56,61 @@ export function RoundtableView({
   onClear,
   onOpenHealth,
   onPromoteToPipeline,
+  prefilledDraft,
+  onClearPrefilledDraft,
 }: RoundtableViewProps) {
   const [draft, setDraft] = useState('');
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
+  /** Auto-follow only while the reader is at (or near) the bottom; scrolling up pauses it. */
+  const stickToBottomRef = useRef(true);
+  const scrollFrameRef = useRef<number | null>(null);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (prefilledDraft?.text) {
+      setDraft(prefilledDraft.text);
+      setDraftNotice(prefilledDraft.notice ?? '已带入上一轮审查结论，确认后按 Enter 发起讨论');
+      onClearPrefilledDraft?.();
+      window.setTimeout(() => textareaRef.current?.focus(), 60);
+    }
+  }, [prefilledDraft, onClearPrefilledDraft]);
 
   const healthMap = new Map(agents.map((a) => [a.id, a]));
 
+  const handleFeedScroll = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickToBottomRef.current = nearBottom;
+    setShowJumpToBottom(!nearBottom);
+  };
+
+  // Instant (not smooth) follow, at most once per frame, and only when the reader hasn't scrolled away
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [room.messages.length, room.messages.at(-1)?.content.length]);
+    if (!stickToBottomRef.current || scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      const el = feedRef.current;
+      if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+  }, [room.messages]);
+
+  useEffect(
+    () => () => {
+      if (scrollFrameRef.current !== null) window.cancelAnimationFrame(scrollFrameRef.current);
+    },
+    []
+  );
+
+  const jumpToBottom = () => {
+    stickToBottomRef.current = true;
+    setShowJumpToBottom(false);
+    const el = feedRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
 
   const toggleParticipant = (id: AgentId) => {
     const health = healthMap.get(id);
@@ -84,7 +137,9 @@ export function RoundtableView({
     const text = draft.trim();
     if (!text || running || sending) return;
     setSending(true);
+    stickToBottomRef.current = true;
     setDraft('');
+    setDraftNotice(null);
     try {
       await onSend(text);
     } finally {
@@ -92,12 +147,13 @@ export function RoundtableView({
     }
   };
 
+  let previousPhaseMessage: RoomMessage | undefined;
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Control Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-[#0f131c] px-5 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-medium text-slate-400">圆桌席位：</span>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 sm:px-5">
+        <div role="group" aria-label="圆桌席位" className="flex flex-wrap items-center gap-1.5">
           {ALL_AGENTS.map((id) => {
             const health = healthMap.get(id);
             const installed = health?.installed ?? false;
@@ -108,12 +164,13 @@ export function RoundtableView({
                 key={id}
                 type="button"
                 onClick={() => toggleParticipant(id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                aria-pressed={installed ? active : undefined}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                   !installed
-                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                    ? 'border-warn/30 bg-warn/10 text-warn hover:bg-warn/20'
                     : active
-                      ? 'border-indigo-500/50 bg-indigo-500/15 text-white'
-                      : 'border-slate-800 bg-slate-900/70 text-slate-500 hover:text-slate-300'
+                      ? 'border-fg-subtle bg-raised text-fg'
+                      : 'border-line bg-bg text-fg-muted hover:text-fg'
                 }`}
                 title={
                   installed
@@ -122,61 +179,48 @@ export function RoundtableView({
                 }
               >
                 <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: installed ? desc.accentColor : '#f59e0b' }}
+                  aria-hidden="true"
+                  className="h-2 w-2 rounded-full bg-(--agent)"
+                  style={{ '--agent': desc.accentColor } as CSSProperties}
                 />
                 <span>{desc.name}</span>
-                {!installed && <AlertCircle className="h-3 w-3 text-amber-400" />}
+                {!installed && <AlertCircle className="h-3 w-3 text-warn" />}
               </button>
             );
           })}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {/* Debate vs Parallel */}
-          <div className="inline-flex rounded-lg border border-slate-800 bg-[#0b0e15] p-0.5">
-            <button
-              type="button"
-              onClick={() => onUpdateRoundtable({ mode: 'debate' })}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                room.roundtable.mode === 'debate'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Users className="h-3 w-3" />
-              多轮圆桌
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdateRoundtable({ mode: 'parallel' })}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                room.roundtable.mode === 'parallel'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Zap className="h-3 w-3" />
-              并行直答
-            </button>
-          </div>
+          <select
+            value={room.roundtable.costProfile ?? 'eco'}
+            onChange={(e) => onUpdateRoundtable({ costProfile: e.target.value as 'eco' | 'deep' })}
+            className="rounded-md border border-line bg-bg px-2 py-1 text-[11px] text-fg-muted"
+            aria-label="推理档位"
+            title="省流：只读讨论/互评/综合压低推理强度并精简上下文（写代码步骤仍用 CLI 默认档位）。深度：沿用各 CLI 全局默认推理强度。"
+          >
+            <option value="eco">省流高效</option>
+            <option value="deep">深度推理</option>
+          </select>
 
           {room.roundtable.mode === 'debate' && (
             <>
               <select
                 value={room.roundtable.rounds}
                 onChange={(e) => onUpdateRoundtable({ rounds: Number(e.target.value) })}
-                className="rounded-lg border border-slate-800 bg-[#0b0e15] px-2 py-1 text-[11px] text-slate-300 focus:border-indigo-500 focus:outline-none"
-                title="圆桌轮次"
+                className="rounded-md border border-line bg-bg px-2 py-1 text-[11px] text-fg-muted"
+                aria-label="圆桌轮次"
+                title="2 轮：独立立场 → 主持人综合。3 轮：独立立场 → 互评 → 主持人综合。"
               >
-                <option value={2}>2 轮（独立方案 → 主持人综合）</option>
-                <option value={3}>3 轮（立场 → 互评 → 主持人综合）</option>
+                <option value={1} hidden>1 轮</option>
+                <option value={2}>2 轮</option>
+                <option value={3}>3 轮</option>
               </select>
 
               <select
                 value={room.roundtable.moderator}
                 onChange={(e) => onUpdateRoundtable({ moderator: e.target.value as AgentId })}
-                className="rounded-lg border border-slate-800 bg-[#0b0e15] px-2 py-1 text-[11px] text-slate-300 focus:border-indigo-500 focus:outline-none"
+                className="rounded-md border border-line bg-bg px-2 py-1 text-[11px] text-fg-muted"
+                aria-label="主持人"
                 title="最终综合方案主持人"
               >
                 <option value="claude">主持人：Claude</option>
@@ -193,7 +237,7 @@ export function RoundtableView({
               type="button"
               onClick={() => void onSynthesize()}
               disabled={running}
-              className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-md border border-fg-subtle bg-raised px-2.5 py-1 text-[11px] font-medium text-fg-muted transition hover:bg-line disabled:opacity-40"
               title="让当前主持人综合参考最新一轮所有模型的回复，输出一份统一方案"
             >
               <Sparkles className="h-3 w-3" />
@@ -206,7 +250,7 @@ export function RoundtableView({
               type="button"
               onClick={onClear}
               disabled={running}
-              className="rounded-lg border border-slate-800 p-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-400 disabled:opacity-40"
+              className="rounded-md border border-line p-1.5 text-fg-muted hover:border-err/40 hover:text-err disabled:opacity-40"
               title="清空对话记录"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -216,19 +260,20 @@ export function RoundtableView({
       </div>
 
       {/* Message Feed */}
-      <div className="flex-1 overflow-y-auto px-5 py-5">
+      <div className="relative min-h-0 flex-1">
+      <div ref={feedRef} onScroll={handleFeedScroll} className="h-full overflow-y-auto px-3 py-5 sm:px-5">
         {room.messages.length === 0 ? (
           <div className="mx-auto flex max-w-2xl flex-col items-center justify-center py-14 text-center">
-            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10">
-              <Sparkles className="h-6 w-6 text-indigo-400" />
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-md border border-line bg-raised">
+              <Sparkles className="h-6 w-6 text-fg-muted" />
             </div>
-            <h3 className="text-lg font-semibold text-white">开始一场多模型圆桌讨论</h3>
-            <p className="mt-2 max-w-lg text-xs leading-relaxed text-slate-400">
+            <h3 className="text-lg font-semibold text-fg">开始一场多模型圆桌讨论</h3>
+            <p className="mt-2 max-w-lg text-xs leading-relaxed text-fg-muted">
               直接输入议题即可触发所有就绪模型进行
-              <span className="text-slate-200">「独立表态 → 交叉互评 → 共识总结」</span>
-              ；也可以用 <code className="rounded bg-slate-800 px-1 text-indigo-300">@claude</code>{' '}
-              <code className="rounded bg-slate-800 px-1 text-emerald-300">@codex</code>{' '}
-              <code className="rounded bg-slate-800 px-1 text-blue-300">@gemini</code> 定向点名。
+              <span className="text-fg">「独立表态 → 交叉互评 → 共识总结」</span>
+              ；也可以用 <code className="rounded-md bg-raised px-1 text-fg">@claude</code>{' '}
+              <code className="rounded-md bg-raised px-1 text-fg">@codex</code>{' '}
+              <code className="rounded-md bg-raised px-1 text-fg">@gemini</code> 定向点名。
               讨论收敛后，可一键把结论转入「分工流水线」落地执行。
             </p>
             <div className="mt-6 grid w-full gap-2.5 sm:grid-cols-2">
@@ -242,7 +287,7 @@ export function RoundtableView({
                   key={sample}
                   type="button"
                   onClick={() => setDraft(sample)}
-                  className="rounded-xl border border-slate-800 bg-[#121622] p-3 text-left text-xs leading-relaxed text-slate-300 transition hover:border-indigo-500/40 hover:bg-[#171c2b] hover:text-white"
+                  className="rounded-md border border-line bg-surface p-3 text-left text-xs leading-relaxed text-fg-muted transition hover:border-fg-subtle hover:bg-raised hover:text-fg"
                 >
                   {sample}
                 </button>
@@ -250,94 +295,128 @@ export function RoundtableView({
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-4xl space-y-4">
-            {room.messages.map((msg) => (
-              <MessageCard
-                key={msg.id}
-                message={msg}
-                onPromoteToPipeline={onPromoteToPipeline}
-              />
-            ))}
-            <div ref={bottomRef} />
+          <div className="mx-auto max-w-[800px] space-y-6">
+            {room.messages.map((message) => {
+              const { roundPhase, roundNumber, topicId } = message;
+              const startsPhase = roundPhase && (
+                previousPhaseMessage?.roundPhase !== roundPhase ||
+                previousPhaseMessage.roundNumber !== roundNumber ||
+                previousPhaseMessage.topicId !== topicId
+              );
+              if (message.sender !== 'system') previousPhaseMessage = message;
+              const label = roundPhase === 'direct' && roundNumber !== undefined
+                ? '并行直答'
+                : roundPhase && PHASE_LABELS[roundPhase];
+
+              return (
+                <div key={message.id}>
+                  {startsPhase && (
+                    <h2 className="mb-4 flex items-center gap-3 text-xs font-medium text-fg-muted after:h-px after:flex-1 after:bg-line">
+                      {roundNumber !== undefined && `第 ${roundNumber} 轮 · `}{label}
+                    </h2>
+                  )}
+                  <MessageCard message={message} onPromoteToPipeline={onPromoteToPipeline} />
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
-
-      {/* Live Status Banner */}
-      {running && (
-        <div className="flex items-center justify-between border-t border-indigo-500/25 bg-indigo-500/10 px-5 py-2 text-xs text-indigo-200">
-          <div className="flex items-center gap-2">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-            <span>{phaseLabel || '正在调度本地官方 CLI 协作中…'}</span>
-          </div>
-          <button
-            type="button"
-            onClick={onAbort}
-            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-          >
-            <Square className="h-3 w-3 fill-current" />
-            停止生成
-          </button>
-        </div>
+      {showJumpToBottom && (
+        <button
+          type="button"
+          onClick={jumpToBottom}
+          className="absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-md border border-line bg-raised px-2.5 py-1 text-[11px] text-fg-muted shadow-sm hover:text-fg"
+        >
+          <ArrowDown className="size-3.5" />
+          回到底部
+        </button>
       )}
+      </div>
 
       {/* Composer */}
-      <div className="border-t border-slate-800/90 bg-[#0e1119] px-5 py-3.5">
-        <div className="mx-auto max-w-4xl">
-          <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1 text-slate-500">
-              <AtSign className="h-3 w-3" />
-              快捷点名：
+      <div className="shrink-0 border-t border-line bg-surface px-3 py-2.5 sm:px-5">
+        {draftNotice && (
+          <div className="mx-auto mb-2 flex max-w-[800px] items-center justify-between gap-2 rounded-md border border-line bg-raised px-3 py-1.5 text-[11px] text-fg">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="size-3.5 shrink-0 text-fg-muted" />
+              {draftNotice}
             </span>
-            {(['claude', 'codex', 'gemini', 'all'] as const).map((token) => (
-              <button
-                key={token}
-                type="button"
-                onClick={() => insertMention(token)}
-                className="rounded-md border border-slate-800 bg-[#141926] px-2 py-0.5 font-mono text-slate-300 transition hover:border-indigo-500/40 hover:text-white"
-              >
-                @{token}
-              </button>
-            ))}
-            <span className="ml-auto text-[10px] text-slate-500">
-              Enter 发送 · Shift+Enter 换行
-            </span>
+            <button
+              type="button"
+              onClick={() => setDraftNotice(null)}
+              className="shrink-0 text-fg-muted hover:text-fg"
+            >
+              收起
+            </button>
           </div>
+        )}
+        <div className="mx-auto max-w-[800px] rounded-md border border-line bg-raised focus-within:border-fg-muted">
+          <textarea
+            ref={textareaRef}
+            rows={2}
+            value={draft}
+            aria-label="输入讨论议题"
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSubmit();
+              }
+            }}
+            placeholder="输入讨论议题，或用 @ 点名参与者…"
+            className="block w-full resize-none bg-transparent px-2.5 pt-2 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
+          />
 
-          <div className="flex items-end gap-2.5 rounded-2xl border border-slate-700/80 bg-[#131824] p-2.5 focus-within:border-indigo-500/70">
-            <textarea
-              ref={textareaRef}
-              rows={2}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSubmit();
-                }
-              }}
-              placeholder="输入讨论议题（直接发送触发全员圆桌，或输入 @claude / @codex / @gemini 定向提问）…"
-              className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
-            />
-            {running ? (
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 p-2">
+            <div role="group" aria-label="快捷点名" className="flex flex-wrap items-center gap-1 text-[11px] text-fg-muted">
+              <AtSign aria-hidden="true" className="size-3" />
+              {(['claude', 'codex', 'gemini', 'all'] as const).map((token) => (
+                <button
+                  key={token}
+                  type="button"
+                  onClick={() => insertMention(token)}
+                  title={token === 'all' ? '@all' : undefined}
+                  className="rounded-md px-1.5 py-1 hover:bg-line hover:text-fg"
+                >
+                  {token === 'all' ? '全员圆桌' : `@${token}`}
+                </button>
+              ))}
+            </div>
+
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <span className="hidden text-[10px] text-fg-muted lg:inline">
+                Enter 发送 · Shift+Enter 换行
+              </span>
+              <select
+                aria-label="圆桌模式"
+                value={room.roundtable.mode}
+                onChange={(e) => onUpdateRoundtable({ mode: e.target.value as RoundtableSettings['mode'] })}
+                className="rounded-md border border-line bg-bg px-1.5 py-1 text-[11px] text-fg-muted"
+              >
+                <option value="debate">多轮圆桌</option>
+                <option value="parallel">并行直答</option>
+              </select>
               <button
                 type="button"
-                onClick={onAbort}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-medium text-white hover:bg-rose-500"
+                onClick={() => void (running ? onAbort() : handleSubmit())}
+                disabled={!running && (!draft.trim() || sending)}
+                className={`inline-flex min-w-17 items-center justify-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium ${
+                  running ? 'bg-err/15 text-fg hover:bg-err/25' : 'bg-fg text-bg hover:bg-fg/90 disabled:opacity-40'
+                }`}
               >
-                <Square className="h-3.5 w-3.5 fill-current" />
-                中止
+                {running
+                  ? <Square className="size-3.5 fill-current text-err" />
+                  : <Send className="size-3.5" />}
+                {running ? '停止' : '发送'}
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void handleSubmit()}
-                disabled={!draft.trim() || sending}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
-              >
-                <Send className="h-3.5 w-3.5" />
-                发送
-              </button>
+            </div>
+
+            {running && (
+              <div role="status" className="flex basis-full items-center gap-1.5 text-xs text-fg-muted">
+                <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+                <span>{phaseLabel || '正在调度本地官方 CLI 协作中…'}</span>
+              </div>
             )}
           </div>
         </div>

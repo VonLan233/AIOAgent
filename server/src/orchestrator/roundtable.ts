@@ -2,6 +2,7 @@ import { nanoid } from 'nanoid';
 import {
   AGENT_CATALOG,
   isRoundtableReply,
+  toRoomSummary,
   type AgentId,
   type Room,
   type RoomMessage,
@@ -17,9 +18,74 @@ import {
   buildSynthesisPrompt,
   hasAllMention,
   parseMentions,
+  resolveRunProfile,
 } from './context.js';
 
 export type BroadcastFn = (event: ServerWsEvent) => void;
+
+export const DELTA_FLUSH_MS = 80;
+export const MAX_TOOLS_PER_MESSAGE = 80;
+export const MAX_TOOL_TEXT = 2000;
+
+function capText(text: string | undefined): string | undefined {
+  if (!text || text.length <= MAX_TOOL_TEXT) return text;
+  return `${text.slice(0, MAX_TOOL_TEXT)}…（已截断 ${text.length - MAX_TOOL_TEXT} 字）`;
+}
+
+/** Bound persisted tool logs: truncate text and keep only the most recent N entries. */
+export function pushTool(tools: ToolActivity[], tool: ToolActivity): void {
+  tool.input = capText(tool.input);
+  tool.output = capText(tool.output);
+  tools.push(tool);
+  if (tools.length > MAX_TOOLS_PER_MESSAGE) tools.splice(0, tools.length - MAX_TOOLS_PER_MESSAGE);
+}
+
+type DeltaEvent = Extract<ServerWsEvent, { type: 'message:delta' }>;
+
+/**
+ * Coalesce high-frequency token deltas for one message into at most one WS frame per `intervalMs`.
+ * Call `flush()` before any other event for the same message (tool / completed) to keep ordering.
+ */
+export function createDeltaBuffer(
+  roomId: string,
+  messageId: string,
+  emit: (ev: DeltaEvent) => void,
+  intervalMs = DELTA_FLUSH_MS
+) {
+  let text = '';
+  let reasoning = '';
+  let model: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!text && !reasoning && !model) return;
+    emit({
+      type: 'message:delta',
+      roomId,
+      messageId,
+      ...(text && { deltaText: text }),
+      ...(reasoning && { deltaReasoning: reasoning }),
+      ...(model && { model }),
+    });
+    text = '';
+    reasoning = '';
+    model = undefined;
+  };
+
+  return {
+    push(d: { text?: string; reasoning?: string; model?: string }) {
+      text += d.text ?? '';
+      reasoning += d.reasoning ?? '';
+      if (d.model) model = d.model;
+      if (!timer) timer = setTimeout(flush, intervalMs);
+    },
+    flush,
+  };
+}
 
 export interface RunControllerManager {
   create(roomId: string): AbortController;
@@ -124,6 +190,14 @@ export class RoundtableEngine {
 
     const adapter = getAdapter(agentId);
     const model = params.modelOverride ?? room.roundtable.modelOverrides?.[agentId];
+    const profile = resolveRunProfile(params.roundPhase ?? 'direct', accessMode, room.roundtable.costProfile);
+    // Content is appended at flush time so the in-memory message (served by GET /api/rooms/:id)
+    // always equals "everything already broadcast" — a client that loads mid-stream never double-applies.
+    const deltas = createDeltaBuffer(room.id, message.id, (ev) => {
+      if (ev.deltaText) message.content += ev.deltaText;
+      if (ev.deltaReasoning) message.reasoning = (message.reasoning ?? '') + ev.deltaReasoning;
+      this.broadcast(ev);
+    });
 
     try {
       const result = await adapter.run({
@@ -132,38 +206,19 @@ export class RoundtableEngine {
         cwd: room.workspace.directory,
         accessMode,
         model,
+        reasoningEffort: profile.reasoningEffort,
+        textOnly: profile.textOnly,
         binaryPath: health.binaryPath,
         signal: params.signal,
         onEvent: (ev) => {
           if (ev.type === 'init') {
             if (ev.model) message.model = ev.model;
             if (ev.sessionId) message.cliSessionId = ev.sessionId;
-            if (ev.model) {
-              this.broadcast({
-                type: 'message:delta',
-                roomId: room.id,
-                messageId: message.id,
-                model: ev.model,
-              });
-            }
+            if (ev.model) deltas.push({ model: ev.model });
           } else if (ev.type === 'text_delta') {
-            message.content += ev.text;
-            message.updatedAt = new Date().toISOString();
-            this.broadcast({
-              type: 'message:delta',
-              roomId: room.id,
-              messageId: message.id,
-              deltaText: ev.text,
-            });
+            deltas.push({ text: ev.text });
           } else if (ev.type === 'reasoning_delta') {
-            message.reasoning = (message.reasoning ?? '') + ev.text;
-            message.updatedAt = new Date().toISOString();
-            this.broadcast({
-              type: 'message:delta',
-              roomId: room.id,
-              messageId: message.id,
-              deltaReasoning: ev.text,
-            });
+            deltas.push({ reasoning: ev.text });
           } else if (ev.type === 'tool_start') {
             const tool: ToolActivity = {
               id: ev.id,
@@ -171,7 +226,8 @@ export class RoundtableEngine {
               input: ev.input,
               status: 'running',
             };
-            message.tools.push(tool);
+            pushTool(message.tools, tool);
+            deltas.flush();
             this.broadcast({ type: 'message:tool', roomId: room.id, messageId: message.id, tool });
           } else if (ev.type === 'tool_end') {
             const existing = message.tools.find((t) => t.id === ev.id);
@@ -180,15 +236,21 @@ export class RoundtableEngine {
               name: ev.name ?? 'tool',
               status: ev.isError ? 'error' : 'done',
             };
-            tool.output = ev.output;
             tool.status = ev.isError ? 'error' : 'done';
-            if (!existing) message.tools.push(tool);
+            if (existing) {
+              tool.output = capText(ev.output);
+            } else {
+              tool.output = ev.output;
+              pushTool(message.tools, tool);
+            }
+            deltas.flush();
             this.broadcast({ type: 'message:tool', roomId: room.id, messageId: message.id, tool });
           } else if (ev.type === 'error') {
             message.errorMessage = ev.message;
           }
         },
       });
+      deltas.flush();
 
       message.content = result.content || message.content;
       message.reasoning = result.reasoning || message.reasoning;
@@ -198,7 +260,7 @@ export class RoundtableEngine {
 
       if (result.aborted) {
         message.status = 'aborted';
-      } else if (result.exitCode !== 0 && !message.content.trim()) {
+      } else if (!message.content.trim() && (result.exitCode !== 0 || message.errorMessage)) {
         message.status = 'error';
         message.errorMessage =
           message.errorMessage || result.stderr || `${descriptor.name} CLI 返回错误码 ${result.exitCode}`;
@@ -206,10 +268,11 @@ export class RoundtableEngine {
         message.status = 'done';
       }
     } catch (err) {
+      // Flush buffered tokens before completion so clients never see deltas after `message:completed`
+      deltas.flush();
       message.status = 'error';
       message.errorMessage = err instanceof Error ? err.message : String(err);
     }
-
     message.updatedAt = new Date().toISOString();
     this.store.saveRoom(room);
     this.broadcast({ type: 'message:completed', roomId: room.id, message });
@@ -244,7 +307,8 @@ export class RoundtableEngine {
 
     room.messages.push(userMessage);
     this.store.saveRoom(room);
-    this.broadcast({ type: 'room:updated', room });
+    this.broadcast({ type: 'room:updated', room: toRoomSummary(room) });
+    this.broadcast({ type: 'message:created', roomId: room.id, message: userMessage });
 
     const controller = this.runs.create(room.id);
     const signal = controller.signal;

@@ -123,6 +123,13 @@ export const claudeAdapter: CliAdapter = {
       opts.accessMode === 'workspace-write' ? 'acceptEdits' : 'plan',
     ];
 
+    // NOTE: never pass `--bare` — it ignores OAuth/keychain and would break the claude.ai login.
+    if (opts.textOnly) {
+      args.push('--tools', '', '--disable-slash-commands');
+    }
+    if (opts.reasoningEffort) {
+      args.push('--effort', opts.reasoningEffort);
+    }
     if (opts.model?.trim()) {
       args.push('--model', opts.model.trim());
     }

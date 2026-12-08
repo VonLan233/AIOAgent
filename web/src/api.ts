@@ -36,7 +36,10 @@ export const api = {
 
   getTemplates: () => request<{ templates: PipelineTemplate[] }>('/api/templates'),
 
+  /** Summaries only (`messages: []` + `messageCount`) */
   listRooms: () => request<{ rooms: Room[] }>('/api/rooms'),
+
+  getRoom: (roomId: string) => request<{ room: Room; running: boolean }>(`/api/rooms/${roomId}`),
 
   createRoom: (body?: { title?: string; workspaceDir?: string }) =>
     request<{ room: Room }>('/api/rooms', {
@@ -122,22 +125,31 @@ export const api = {
     }),
 };
 
+/**
+ * Auto-reconnecting WS. `onStatusChange(true, isReconnect)` lets the caller resync state missed while offline.
+ * Cleanup detaches every handler before closing so nothing fires after unmount.
+ */
 export function connectWs(
   onEvent: (event: ServerWsEvent) => void,
-  onStatusChange?: (connected: boolean) => void
+  onStatusChange?: (connected: boolean, isReconnect: boolean) => void
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let retryTimer: number | null = null;
+  let attempts = 0;
+  let everConnected = false;
 
   const connect = () => {
     if (closed) return;
+    retryTimer = null;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${protocol}//${window.location.host}/ws`;
     ws = new WebSocket(url);
 
     ws.onopen = () => {
-      onStatusChange?.(true);
+      attempts = 0;
+      onStatusChange?.(true, everConnected);
+      everConnected = true;
     };
 
     ws.onmessage = (evt) => {
@@ -150,9 +162,10 @@ export function connectWs(
     };
 
     ws.onclose = () => {
-      onStatusChange?.(false);
-      if (!closed) {
-        retryTimer = window.setTimeout(connect, 1800);
+      onStatusChange?.(false, false);
+      if (!closed && retryTimer === null) {
+        // 1s, 2s, 4s … capped at 10s
+        retryTimer = window.setTimeout(connect, Math.min(10000, 1000 * 2 ** attempts++));
       }
     };
 
@@ -166,6 +179,10 @@ export function connectWs(
   return () => {
     closed = true;
     if (retryTimer !== null) window.clearTimeout(retryTimer);
-    ws?.close();
+    if (ws) {
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.close();
+      ws = null;
+    }
   };
 }

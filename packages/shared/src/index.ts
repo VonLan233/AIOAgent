@@ -4,6 +4,9 @@ export type WorkspaceAccessMode = 'read-only' | 'workspace-write';
 
 export type OrchestrationMode = 'roundtable' | 'pipeline';
 
+/** eco = 省流高效（默认，压低推理档位与上下文）；deep = 深度（沿用各 CLI 全局默认推理档位） */
+export type CostProfile = 'eco' | 'deep';
+
 export interface AgentDescriptor {
   id: AgentId;
   name: string;
@@ -96,6 +99,8 @@ export interface RoundtableSettings {
   rounds: number; // 1 = direct, 2 = position + critique, 3 = position + critique + synthesis
   moderator: AgentId;
   modelOverrides: Partial<Record<AgentId, string>>;
+  /** Defaults to 'eco' when absent */
+  costProfile?: CostProfile;
 }
 
 export interface PipelineStepConfig {
@@ -158,7 +163,9 @@ export interface Room {
   activeMode: OrchestrationMode;
   workspace: WorkspaceConfig;
   roundtable: RoundtableSettings;
+  /** Lightweight list/WS payloads send `messages: []` plus this count; fetch GET /api/rooms/:id for history */
   messages: RoomMessage[];
+  messageCount?: number;
   activePipeline?: PipelineRun;
   createdAt: string;
   updatedAt: string;
@@ -166,6 +173,10 @@ export interface Room {
 
 export interface CliSettings {
   customPaths: Partial<Record<AgentId, string>>;
+}
+
+export function toRoomSummary(room: Room): Room {
+  return { ...room, messages: [], messageCount: room.messages.length };
 }
 
 // WebSocket event union (Server -> Client)

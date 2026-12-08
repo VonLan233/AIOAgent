@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { nanoid } from 'nanoid';
 import type { AgentId, CliSettings, Room } from '@aioagent/shared';
+import { pushTool } from '../orchestrator/roundtable.js';
 
 interface PersistedData {
   rooms: Room[];
@@ -26,13 +27,34 @@ export class LocalStore {
     try {
       const raw = readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<Omit<PersistedData, 'rooms'> & { rooms: StoredRoom[] }>;
+      const rooms: Room[] = Array.isArray(parsed.rooms)
+        ? parsed.rooms.map((room) => ({
+            ...room,
+            activeMode: room.activeMode === 'pipeline' ? 'pipeline' : 'roundtable',
+          }))
+        : [];
+      for (const room of rooms) {
+        if (room.activePipeline?.status === 'running') {
+          room.activePipeline.status = 'aborted';
+          for (const step of room.activePipeline.steps) {
+            if (step.status === 'running') {
+              step.status = 'error';
+              step.errorMessage = '服务已重启，可点击「重做本步」从这里继续';
+            }
+          }
+        }
+        for (const msg of room.messages ?? []) {
+          if (msg.status === 'streaming') {
+            msg.status = 'aborted';
+          }
+          // One-time cleanup of oversized tool logs persisted before limits existed
+          const tools = msg.tools ?? [];
+          msg.tools = [];
+          for (const tool of tools) pushTool(msg.tools, tool);
+        }
+      }
       return {
-        rooms: Array.isArray(parsed.rooms)
-          ? parsed.rooms.map((room) => ({
-              ...room,
-              activeMode: room.activeMode === 'pipeline' ? 'pipeline' : 'roundtable',
-            }))
-          : [],
+        rooms,
         cliSettings: parsed.cliSettings ?? { customPaths: {} },
       };
     } catch {

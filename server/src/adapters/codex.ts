@@ -273,6 +273,11 @@ export const codexAdapter: CliAdapter = {
       opts.accessMode === 'workspace-write' ? 'workspace-write' : 'read-only',
     ];
 
+    // Override ~/.codex/config.toml (often `xhigh`) for cheap phases; undefined keeps the user's default.
+    if (opts.reasoningEffort) {
+      args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
+    }
+
     const resolvedModel = opts.model?.trim() || resolveCodexFallbackModel();
     if (resolvedModel) {
       args.push('-m', resolvedModel);

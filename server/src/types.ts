@@ -9,6 +9,8 @@ export type CliStreamEvent =
   | { type: 'usage'; usage: MessageUsage }
   | { type: 'error'; message: string };
 
+export type ReasoningEffort = 'low' | 'medium' | 'high';
+
 export interface CliRunOptions {
   prompt: string;
   systemPrompt?: string;
@@ -16,6 +18,10 @@ export interface CliRunOptions {
   accessMode: WorkspaceAccessMode;
   model?: string;
   resumeSessionId?: string;
+  /** Override the CLI's global reasoning effort; undefined keeps the user's own CLI default */
+  reasoningEffort?: ReasoningEffort;
+  /** Pure-text phase (critique / synthesis / planner): disable tools & slash commands, don't re-scan the repo */
+  textOnly?: boolean;
   binaryPath: string;
   signal?: AbortSignal;
   onEvent: (event: CliStreamEvent) => void;

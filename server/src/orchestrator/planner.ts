@@ -6,6 +6,7 @@ import type {
   WorkspaceAccessMode,
 } from '@aioagent/shared';
 import { CliRegistry, getAdapter } from '../adapters/registry.js';
+import { clip, resolveRunProfile } from './context.js';
 import { PIPELINE_TEMPLATES } from './templates.js';
 
 export interface PlannedPipeline {
@@ -162,7 +163,7 @@ export async function autoPlanPipeline(params: {
     'JSON 格式：{"title":"简短流水线名称","steps":[{"title":"6-12字步骤名","agentId":"claude|codex|gemini","rolePrompt":"给该模型的具体执行指令（1-2句话）","accessMode":"read-only|workspace-write","requireApproval":true}]}',
   ].join('\n');
 
-  const prompt = `请根据以下目标自动生成最优多模型分工流水线（仅返回 JSON，不要读取文件或调用工具）：\n\n${params.goal.slice(0, 6000)}`;
+  const prompt = `目标（仅返回 JSON）：\n\n${clip(params.goal, 4000)}`;
 
   try {
     const result = await adapter.run({
@@ -170,6 +171,7 @@ export async function autoPlanPipeline(params: {
       systemPrompt,
       cwd: params.room.workspace.directory,
       accessMode: 'read-only',
+      ...resolveRunProfile('planner', 'read-only'),
       binaryPath: health.binaryPath,
       signal: controller.signal,
       onEvent: () => {},

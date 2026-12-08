@@ -295,9 +295,13 @@ export const geminiAdapter: CliAdapter = {
       opts.accessMode === 'read-only'
         ? '\n[只读安全约束] 当前为只读讨论模式，仅允许读取/检索文件，严禁修改或写入任何文件。'
         : '';
+    const textOnlyGuard = opts.textOnly
+      ? '\n[纯文本阶段] 所需材料已全部在下方提供，请直接基于这些文本作答，不要遍历项目目录或调用工具。'
+      : '';
+    const guards = `${readOnlyGuard}${textOnlyGuard}`;
     const fullPrompt = opts.systemPrompt?.trim()
-      ? `[系统角色与约束]\n${opts.systemPrompt.trim()}${readOnlyGuard}\n\n[任务与上下文]\n${opts.prompt}`
-      : `${opts.prompt}${readOnlyGuard}`;
+      ? `[系统角色与约束]\n${opts.systemPrompt.trim()}${guards}\n\n[任务与上下文]\n${opts.prompt}`
+      : `${opts.prompt}${guards}`;
 
     // Fallback when user explicitly points to `@google/gemini-cli` (`gemini`)
     if (isLegacyGeminiBinary(opts.binaryPath)) {
@@ -316,12 +320,18 @@ export const geminiAdapter: CliAdapter = {
     }
 
     // Default: Official Google Antigravity CLI (`agy`)
-    // NOTE: In headless `-p` mode, `--mode plan` blocks sandboxed `run_command` inspection;
-    // using `--sandbox` directly lets AGY run read-only inspection commands cleanly.
+    // NOTE: In headless `-p` mode, `--mode plan` and `--mode accept-edits` still deny `run_command`;
+    // keep `--sandbox` always on, and add `--dangerously-skip-permissions` only for workspace-write.
     const args: string[] = ['--sandbox', '--output-format', 'stream-json'];
 
     if (opts.accessMode === 'workspace-write') {
-      args.push('--mode', 'accept-edits');
+      args.push('--dangerously-skip-permissions');
+    }
+    if (opts.textOnly) {
+      args.push('--disable-slash-commands');
+    }
+    if (opts.reasoningEffort) {
+      args.push('--effort', opts.reasoningEffort);
     }
 
     if (opts.model?.trim()) {
