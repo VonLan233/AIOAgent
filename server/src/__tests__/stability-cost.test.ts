@@ -1,12 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentId, PipelineRun, RoomMessage, ServerWsEvent, ToolActivity } from '@aioagent/shared';
-import { claudeAdapter } from '../adapters/claude.js';
+import { suggestNextStep } from '@aioagent/shared';
+import type { AgentId, PipelineRun, Room, RoomMessage, ServerWsEvent, ToolActivity } from '@aioagent/shared';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { claudeAdapter, disabledPluginsSettings } from '../adapters/claude.js';
 import { codexAdapter } from '../adapters/codex.js';
 import { geminiAdapter } from '../adapters/gemini.js';
 import {
   BUDGET,
   buildCritiquePrompt,
   buildPipelineStepPrompt,
+  buildRoleCard,
+  STABLE_SYSTEM_PROMPT,
+  withRoleCard,
   buildSynthesisPrompt,
   clip,
   formatRecentHistory,
@@ -107,7 +114,29 @@ describe('Context budgets', () => {
     const critique = buildCritiquePrompt('topic', 'claude', [big('claude'), big('codex'), big('gemini')]);
     expect(critique.length).toBeLessThan(3 * (BUDGET.peerPerAgent + 100) + 200);
     const synthesis = buildSynthesisPrompt('topic', [big('claude'), big('codex')], [big('claude'), big('codex')]);
-    expect(synthesis.length).toBeLessThan(2 * (BUDGET.synthesisPerAgent + 200) + 200);
+    expect(synthesis.length).toBeLessThan(2 * (BUDGET.peerPerAgent + BUDGET.critiqueInSynthesis + 200) + 200);
+  });
+
+  it('critique prompt is identical for every agent and is a byte prefix of the synthesis prompt (prefix cache)', () => {
+    const r1 = [
+      { agentId: 'claude' as AgentId, content: 'A'.repeat(9000) },
+      { agentId: 'codex' as AgentId, content: 'B' },
+    ];
+    const forClaude = buildCritiquePrompt('topic', 'claude', r1);
+    expect(buildCritiquePrompt('topic', 'codex', r1)).toBe(forClaude);
+    expect(buildSynthesisPrompt('topic', r1, [{ agentId: 'codex', content: 'crit' }]).startsWith(forClaude)).toBe(true);
+  });
+
+  it('system prompt is constant; per-call identity goes at the tail', () => {
+    const room = {
+      id: 'r', title: 'T', activeMode: 'roundtable', messages: [], createdAt: '', updatedAt: '',
+      workspace: { directory: '/w', accessMode: 'read-only' },
+      roundtable: { participants: ['claude', 'codex'], mode: 'debate', rounds: 3, moderator: 'claude', modelOverrides: {} },
+    } as Room;
+    const full = withRoleCard('SHARED', buildRoleCard('codex', room, 'critique'));
+    expect(full.startsWith('SHARED')).toBe(true);
+    expect(full).toContain('Codex CLI');
+    expect(STABLE_SYSTEM_PROMPT).not.toMatch(/Codex|Claude|Gemini|\/w/);
   });
 
   it('pipeline handoff sends the previous step in full-ish and older steps as digests', () => {
@@ -142,13 +171,15 @@ describe('Context budgets', () => {
 
 describe('Per-phase cost profile', () => {
   it('eco lowers effort for read-only phases, keeps CLI default for write steps, disables tools for text phases', () => {
-    expect(resolveRunProfile('position', 'read-only')).toEqual({ reasoningEffort: 'medium', textOnly: false });
-    expect(resolveRunProfile('critique', 'read-only')).toEqual({ reasoningEffort: 'low', textOnly: true });
-    expect(resolveRunProfile('synthesis', 'read-only')).toEqual({ reasoningEffort: 'medium', textOnly: true });
-    expect(resolveRunProfile('pipeline', 'workspace-write')).toEqual({ textOnly: false });
-    expect(resolveRunProfile('planner', 'read-only', 'deep')).toEqual({ reasoningEffort: 'low', textOnly: true });
-    expect(resolveRunProfile('position', 'read-only', 'deep')).toEqual({ textOnly: false });
-    expect(resolveRunProfile('synthesis', 'read-only', 'deep')).toEqual({ textOnly: true });
+    const P = (reasoningEffort: string | undefined, textOnly: boolean, readOnlyTools: boolean, lean: boolean) =>
+      ({ ...(reasoningEffort && { reasoningEffort }), textOnly, readOnlyTools, lean });
+    expect(resolveRunProfile('position', 'read-only')).toEqual(P('medium', false, true, true));
+    expect(resolveRunProfile('critique', 'read-only')).toEqual(P('low', true, false, true));
+    expect(resolveRunProfile('synthesis', 'read-only')).toEqual(P('medium', true, false, true));
+    expect(resolveRunProfile('pipeline', 'workspace-write')).toEqual(P(undefined, false, false, true));
+    expect(resolveRunProfile('planner', 'read-only', 'deep')).toEqual(P('low', true, false, true));
+    expect(resolveRunProfile('position', 'read-only', 'deep')).toEqual(P(undefined, false, false, false));
+    expect(resolveRunProfile('synthesis', 'read-only', 'deep')).toEqual(P(undefined, true, false, true));
   });
 });
 
@@ -160,10 +191,27 @@ describe('CLI argument generation', () => {
     expect(args).toContain('--disable-slash-commands');
     expect(args.slice(args.indexOf('--effort'), args.indexOf('--effort') + 2)).toEqual(['--effort', 'low']);
     expect(args).not.toContain('--bare');
+    // plan mode + no tools makes Claude print a fake Write tool call into the answer
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('default');
+    expect(claudeAdapter.buildInvocation(baseOpts()).args).toContain('plan');
 
     const plain = claudeAdapter.buildInvocation(baseOpts()).args;
     expect(plain).not.toContain('--tools');
     expect(plain).not.toContain('--effort');
+  });
+
+  it('claude: read-only toolset, lean env and plugin kill-switch', () => {
+    const args = claudeAdapter.buildInvocation(baseOpts({ readOnlyTools: true, lean: true })).args;
+    expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
+    expect(args).toContain('--strict-mcp-config');
+    expect(args).toContain('--no-session-persistence');
+    expect(claudeAdapter.buildInvocation(baseOpts({ resumeSessionId: 's' })).args).not.toContain('--no-session-persistence');
+
+    const dir = mkdtempSync(join(tmpdir(), 'aio-'));
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, JSON.stringify({ enabledPlugins: { 'a@x': true, 'b@y': true } }));
+    expect(JSON.parse(disabledPluginsSettings(file)!)).toEqual({ enabledPlugins: { 'a@x': false, 'b@y': false } });
+    expect(disabledPluginsSettings(join(dir, 'missing.json'))).toBeUndefined();
   });
 
   it('codex: overrides model_reasoning_effort only when requested', () => {
@@ -187,5 +235,45 @@ describe('CLI argument generation', () => {
     const write = geminiAdapter.buildInvocation(baseOpts({ binaryPath: '/x/agy', accessMode: 'workspace-write' }));
     expect(write.args).toContain('--sandbox');
     expect(write.args).toContain('--dangerously-skip-permissions');
+  });
+});
+
+describe('Grey next-step suggestion', () => {
+  const m = (sender: RoomMessage['sender'], extra: Partial<RoomMessage> = {}): RoomMessage => ({
+    id: Math.random().toString(36), roomId: 'r', sender, senderLabel: '', content: 'x', tools: [],
+    status: 'done', createdAt: '', updatedAt: '', ...extra,
+  });
+
+  it('walks empty → retry → ask others → synthesize → promote, and hides while busy', () => {
+    expect(suggestNextStep([], false)?.kind).toBe('text');
+    expect(suggestNextStep([], true)).toBeNull();
+
+    const topic = m('user', { content: '设计缓存层' });
+    expect(suggestNextStep([topic, m('claude', { status: 'error', content: '' })], false)).toMatchObject({ kind: 'text', text: '设计缓存层' });
+    expect(suggestNextStep([topic, m('claude', { status: 'streaming' })], false)).toBeNull();
+    expect(suggestNextStep([topic, m('claude')], false)).toMatchObject({ kind: 'text' });
+    expect(suggestNextStep([topic, m('claude'), m('codex')], false)?.kind).toBe('synthesize');
+    expect(
+      suggestNextStep([topic, m('claude'), m('codex'), m('claude', { roundPhase: 'synthesis', content: 'PLAN' })], false)
+    ).toEqual({ kind: 'promote', hint: expect.any(String), text: 'PLAN' });
+  });
+});
+
+describe('Cache-hit usage parsing', () => {
+  it('normalizes Claude (uncached + write + read) and Codex cached_input_tokens', async () => {
+    const { parseClaudeLine } = await import('../adapters/claude.js');
+    const { parseCodexLine } = await import('../adapters/codex.js');
+    const { createParserState } = await import('../adapters/base.js');
+    const claude = parseClaudeLine(
+      JSON.stringify({ type: 'result', usage: { input_tokens: 2, cache_creation_input_tokens: 1998, cache_read_input_tokens: 8000, output_tokens: 5 } }),
+      createParserState()
+    ).find((e) => e.type === 'usage');
+    expect(claude).toMatchObject({ usage: { inputTokens: 10_000, cachedInputTokens: 8000 } });
+
+    const codex = parseCodexLine(
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 16_000, cached_input_tokens: 12_000, output_tokens: 5 } }),
+      createParserState()
+    ).find((e) => e.type === 'usage');
+    expect(codex).toMatchObject({ usage: { inputTokens: 16_000, cachedInputTokens: 12_000 } });
   });
 });

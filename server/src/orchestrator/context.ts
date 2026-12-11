@@ -18,8 +18,9 @@ export const BUDGET = {
   historyMessages: 6,
   historyPerMessage: 1200,
   historyTotal: 6000,
-  peerPerAgent: 3500,
-  synthesisPerAgent: 3000,
+  /** Same clip in critique AND synthesis so both prompts share a byte-identical prefix (prefix cache). */
+  peerPerAgent: 2500,
+  critiqueInSynthesis: 1200,
   goal: 4000,
   upstreamPrev: 6000,
   upstreamOlder: 800,
@@ -38,14 +39,19 @@ export type RunPhase = 'direct' | 'position' | 'critique' | 'synthesis' | 'pipel
 
 export interface RunProfile {
   reasoningEffort?: ReasoningEffort;
+  /** No tools at all: every input is already in the prompt */
   textOnly: boolean;
+  /** Only read/search tools (Claude: Read,Grep,Glob) */
+  readOnlyTools: boolean;
+  /** Skip the user's MCP servers and plugins (their hooks/skills add ~8–20k tokens per call) */
+  lean: boolean;
 }
 
 /**
  * Per-phase CLI cost tier.
- * - critique / synthesis / planner only read text we already pass in → tools off in every profile.
- * - eco lowers reasoning effort everywhere except workspace-write steps (keep the user's CLI default there).
- * - deep keeps each CLI's global default effort.
+ * - critique / synthesis / planner only read text we already pass in → no tools, lean, in every profile.
+ * - eco: lower reasoning effort (except workspace-write), read-only toolset for read-only phases, lean env.
+ * - deep: each CLI's own defaults and full user environment.
  */
 export function resolveRunProfile(
   phase: RunPhase,
@@ -53,9 +59,25 @@ export function resolveRunProfile(
   costProfile: CostProfile = 'eco'
 ): RunProfile {
   const textOnly = phase === 'critique' || phase === 'synthesis' || phase === 'planner';
-  if (phase === 'planner') return { reasoningEffort: 'low', textOnly };
-  if (costProfile === 'deep' || accessMode === 'workspace-write') return { textOnly };
-  return { reasoningEffort: phase === 'critique' ? 'low' : 'medium', textOnly };
+  const eco = costProfile === 'eco';
+  const lean = textOnly || eco;
+  const readOnlyTools = !textOnly && eco && accessMode === 'read-only';
+  if (phase === 'planner') return { reasoningEffort: 'low', textOnly, readOnlyTools, lean };
+  if (!eco || accessMode === 'workspace-write') return { textOnly, readOnlyTools, lean };
+  return { reasoningEffort: phase === 'critique' ? 'low' : 'medium', textOnly, readOnlyTools, lean };
+}
+
+/**
+ * The ONLY system prompt sent to any CLI. It never varies by room, agent or phase, so each CLI's
+ * system-prompt cache stays warm across every call. Per-call identity/task goes at the END of the
+ * user prompt (see `buildRoleCard`), after the shared material, so prefixes stay identical too.
+ */
+export const STABLE_SYSTEM_PROMPT =
+  '你在 AIOAgent 多模型协作工作台中发言。中文回复（代码与术语保留英文），直接、高信息密度，不客套、不复述题目。' +
+  '用户消息末尾的【你的身份与任务】是本次调用的角色与要求，以它为准。';
+
+export function withRoleCard(prompt: string, roleCard: string): string {
+  return `${prompt}\n\n【你的身份与任务】\n${roleCard}`;
 }
 
 const MENTION_REGEX = /@(claude|codex|gemini|agy|all)\b/gi;
@@ -115,34 +137,36 @@ export function formatRecentHistory(messages: RoomMessage[], limit: number = BUD
   return blocks.join('\n\n');
 }
 
-export function buildRoundtableSystemPrompt(agentId: AgentId, room: Room, phase: 'direct' | 'position' | 'critique' | 'synthesis'): string {
+/** Per-call identity + task; appended at the tail of the user prompt via `withRoleCard`. */
+export function buildRoleCard(
+  agentId: AgentId,
+  room: Room,
+  phase: 'direct' | 'position' | 'critique' | 'synthesis'
+): string {
   const self = AGENT_CATALOG[agentId];
   const peerNames = room.roundtable.participants
     .filter((id) => id !== agentId)
     .map((id) => AGENT_CATALOG[id].name)
     .join('、');
-
-  const textOnly = phase === 'critique' || phase === 'synthesis';
-  const base = [
-    `你是 ${self.name}（${self.defaultRole}），在多模型圆桌「${room.title}」中发言${peerNames ? `，同场：${peerNames}` : ''}。`,
-    textOnly
-      ? '本轮所需材料已全部提供，直接基于文本作答，不要再读取或检索工作区文件。'
-      : `工作区：${room.workspace.directory}（${room.workspace.accessMode === 'read-only' ? '只读，勿改文件' : '可读写'}）。`,
-    '中文回复（代码/术语保留英文），直接、高信息密度，无客套。',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const who = `你是 ${self.name}（${self.defaultRole}），圆桌「${room.title}」${peerNames ? `，同场：${peerNames}` : ''}。`;
+  const workspace = `工作区：${room.workspace.directory}（${room.workspace.accessMode === 'read-only' ? '只读，勿改文件' : '可读写'}）。`;
+  const textOnly = '所需材料已全部在上方，直接基于文本作答，不要读取或检索工作区文件。';
+  // Output tokens dominate per-call cost once input is cached; eco asks for a tight answer.
+  const brevity =
+    (room.roundtable.costProfile ?? 'eco') === 'eco'
+      ? `\n省流模式：只写关键结论与理由，正文控制在 ${phase === 'synthesis' ? 1000 : 600} 字以内。`
+      : '';
 
   if (phase === 'position') {
-    return `${base}\n【第 1 轮 · 独立立场】独立给出核心判断、关键论据、风险与建议。`;
+    return `${who}${workspace}\n第 1 轮 · 独立立场：独立给出核心判断、关键论据、风险与建议。${brevity}`;
   }
   if (phase === 'critique') {
-    return `${base}\n【第 2 轮 · 交叉互评】针对他人观点：1. 赞同的亮点；2. 盲区、错误假设或更优替代；3. 更新后的立场。只写增量，不复述原文。`;
+    return `${who}${textOnly}\n第 2 轮 · 交叉互评（上方「${self.name}」的观点是你自己的）：1. 赞同的亮点；2. 盲区、错误假设或更优替代；3. 更新后的立场。只写增量，不复述原文。${brevity}`;
   }
   if (phase === 'synthesis') {
-    return `${base}\n【主持人综合】融合全部发言模型的方案，输出唯一、可直接落地的最终方案，结构：\n1. **各家亮点吸收**（采纳了谁的哪些建议）\n2. **最终统一方案**（完整设计与关键规范）\n3. **关键分歧与取舍理由**\n4. **可执行分工与落地步骤**（谁做什么，便于转入分工流水线）`;
+    return `${who}${textOnly}\n作为主持人融合全部发言模型的方案，输出唯一、可直接落地的最终方案，结构：\n1. **各家亮点吸收**（采纳了谁的哪些建议）\n2. **最终统一方案**（完整设计与关键规范）\n3. **关键分歧与取舍理由**\n4. **可执行分工与落地步骤**（谁做什么，便于转入分工流水线）${brevity}`;
   }
-  return base;
+  return `${who}${workspace}\n直接回答当前议题。${brevity}`;
 }
 
 export function buildDirectOrPositionPrompt(userPrompt: string, historyMessages: RoomMessage[]): string {
@@ -156,13 +180,15 @@ export function buildCritiquePrompt(
   selfAgent: AgentId,
   round1Responses: Array<{ agentId: AgentId; content: string }>
 ): string {
-  const peerBlocks = round1Responses
-    .map((r) => {
-      const label = r.agentId === selfAgent ? `${AGENT_CATALOG[r.agentId].name}（你自己）` : AGENT_CATALOG[r.agentId].name;
-      return `### ${label}\n${clip(r.content, BUDGET.peerPerAgent)}`;
-    })
-    .join('\n\n');
+  void selfAgent; // identity lives in the role card so this prompt is identical for every agent
+  return round1Block(userPrompt, round1Responses);
+}
 
+/** Shared prefix of critique and synthesis prompts — must stay byte-identical between the two. */
+function round1Block(userPrompt: string, round1Responses: Array<{ agentId: AgentId; content: string }>): string {
+  const peerBlocks = round1Responses
+    .map((r) => `### ${AGENT_CATALOG[r.agentId].name}\n${clip(r.content, BUDGET.peerPerAgent)}`)
+    .join('\n\n');
   return `【议题】\n${clip(userPrompt, BUDGET.goal)}\n\n【第 1 轮观点】\n${peerBlocks}`;
 }
 
@@ -171,21 +197,13 @@ export function buildSynthesisPrompt(
   round1Responses: Array<{ agentId: AgentId; content: string }>,
   round2Responses: Array<{ agentId: AgentId; content: string }> = []
 ): string {
-  // With critiques present, each agent's budget is split between its position and its critique
-  const perAgent = round2Responses.length > 0 ? Math.floor(BUDGET.synthesisPerAgent * 0.6) : BUDGET.synthesisPerAgent;
-  const r1 = round1Responses
-    .map((r) => `### ${AGENT_CATALOG[r.agentId].name}\n${clip(r.content, perAgent)}`)
-    .join('\n\n');
-
-  const sections = [`【议题】\n${clip(userPrompt, BUDGET.goal)}`, `【各模型方案】\n${r1}`];
-
+  const sections = [round1Block(userPrompt, round1Responses)];
   if (round2Responses.length > 0) {
     const r2 = round2Responses
-      .map((r) => `### ${AGENT_CATALOG[r.agentId].name}\n${clip(r.content, BUDGET.synthesisPerAgent - perAgent)}`)
+      .map((r) => `### ${AGENT_CATALOG[r.agentId].name}\n${clip(r.content, BUDGET.critiqueInSynthesis)}`)
       .join('\n\n');
-    sections.push(`【交叉互评】\n${r2}`);
+    sections.push(`【第 2 轮交叉互评】\n${r2}`);
   }
-
   return sections.join('\n\n');
 }
 
@@ -193,10 +211,10 @@ export function buildPipelineStepPrompt(
   pipeline: PipelineRun,
   stepIndex: number,
   extraFeedback?: string
-): { systemPrompt: string; userPrompt: string } {
+): { roleCard: string; userPrompt: string } {
   const step = pipeline.steps[stepIndex];
   const agent = AGENT_CATALOG[step.agentId];
-  const systemPrompt = [
+  const roleCard = [
     `你是流水线「${pipeline.title}」第 ${stepIndex + 1}/${pipeline.steps.length} 步「${step.title}」的执行者 ${agent.name}。`,
     `权限：${step.accessMode === 'workspace-write' ? '可修改工作区代码并运行命令' : '只读分析，勿改文件'}。`,
     `角色指令：${step.rolePrompt}`,
@@ -225,10 +243,8 @@ export function buildPipelineStepPrompt(
     parts.push(`【审阅返工意见】\n${extraFeedback.trim()}`);
   }
 
-  parts.push(`【执行当前步骤：${step.title}】`);
-
   return {
-    systemPrompt,
+    roleCard,
     userPrompt: parts.join('\n\n'),
   };
 }

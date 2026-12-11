@@ -157,6 +157,8 @@ export function parseCodexLine(line: string, state: ParserState): CliStreamEvent
         type: 'usage',
         usage: {
           inputTokens: typeof totalUsage.input_tokens === 'number' ? totalUsage.input_tokens : undefined,
+          cachedInputTokens:
+            typeof totalUsage.cached_input_tokens === 'number' ? totalUsage.cached_input_tokens : undefined,
           outputTokens: typeof totalUsage.output_tokens === 'number' ? totalUsage.output_tokens : undefined,
         },
       });
@@ -237,6 +239,7 @@ export function parseCodexLine(line: string, state: ParserState): CliStreamEvent
         type: 'usage',
         usage: {
           inputTokens: typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
+          cachedInputTokens: typeof u.cached_input_tokens === 'number' ? u.cached_input_tokens : undefined,
           outputTokens: typeof u.output_tokens === 'number' ? u.output_tokens : undefined,
         },
       });

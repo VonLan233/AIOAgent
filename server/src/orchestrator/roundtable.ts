@@ -14,11 +14,13 @@ import type { LocalStore } from '../store/db.js';
 import {
   buildCritiquePrompt,
   buildDirectOrPositionPrompt,
-  buildRoundtableSystemPrompt,
+  buildRoleCard,
   buildSynthesisPrompt,
   hasAllMention,
   parseMentions,
   resolveRunProfile,
+  STABLE_SYSTEM_PROMPT,
+  withRoleCard,
 } from './context.js';
 
 export type BroadcastFn = (event: ServerWsEvent) => void;
@@ -136,7 +138,8 @@ export class RoundtableEngine {
     room: Room;
     agentId: AgentId;
     prompt: string;
-    systemPrompt: string;
+    /** Per-call identity/task, appended to the prompt tail (system prompt stays constant for caching) */
+    roleCard: string;
     roleTag: string;
     roundNumber?: number;
     roundPhase: RoomMessage['roundPhase'];
@@ -201,13 +204,12 @@ export class RoundtableEngine {
 
     try {
       const result = await adapter.run({
-        prompt: params.prompt,
-        systemPrompt: params.systemPrompt,
+        prompt: withRoleCard(params.prompt, params.roleCard),
+        systemPrompt: STABLE_SYSTEM_PROMPT,
         cwd: room.workspace.directory,
         accessMode,
         model,
-        reasoningEffort: profile.reasoningEffort,
-        textOnly: profile.textOnly,
+        ...profile,
         binaryPath: health.binaryPath,
         signal: params.signal,
         onEvent: (ev) => {
@@ -344,7 +346,7 @@ export class RoundtableEngine {
               room,
               agentId,
               prompt,
-              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'direct'),
+              roleCard: buildRoleCard(agentId, room, 'direct'),
               roleTag: '定向回应',
               roundPhase: 'direct',
               topicId: userMessage.id,
@@ -391,7 +393,7 @@ export class RoundtableEngine {
               room,
               agentId,
               prompt,
-              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'direct'),
+              roleCard: buildRoleCard(agentId, room, 'direct'),
               roleTag: '并行视角',
               roundNumber: 1,
               roundPhase: 'direct',
@@ -419,7 +421,7 @@ export class RoundtableEngine {
             room,
             agentId,
             prompt: r1Prompt,
-            systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'position'),
+            roleCard: buildRoleCard(agentId, room, 'position'),
             roleTag: '第 1 轮 · 独立立场',
             roundNumber: 1,
             roundPhase: 'position',
@@ -453,7 +455,7 @@ export class RoundtableEngine {
               room,
               agentId,
               prompt: buildCritiquePrompt(text, agentId, r1Success),
-              systemPrompt: buildRoundtableSystemPrompt(agentId, room, 'critique'),
+              roleCard: buildRoleCard(agentId, room, 'critique'),
               roleTag: '第 2 轮 · 交叉互评',
               roundNumber: 2,
               roundPhase: 'critique',
@@ -487,7 +489,7 @@ export class RoundtableEngine {
         room,
         agentId: moderator,
         prompt: buildSynthesisPrompt(text, r1Success, r2Success),
-        systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
+        roleCard: buildRoleCard(moderator, room, 'synthesis'),
         roleTag: `第 ${finalRoundNum} 轮 · 主持人综合方案`,
         roundNumber: finalRoundNum,
         roundPhase: 'synthesis',
@@ -561,7 +563,7 @@ export class RoundtableEngine {
         room,
         agentId: moderator,
         prompt: buildSynthesisPrompt(topic.content, r1.length > 0 ? r1 : r2, r1.length > 0 ? r2 : []),
-        systemPrompt: buildRoundtableSystemPrompt(moderator, room, 'synthesis'),
+        roleCard: buildRoleCard(moderator, room, 'synthesis'),
         roleTag: '主持人综合方案',
         roundPhase: 'synthesis',
         topicId: topic.id,

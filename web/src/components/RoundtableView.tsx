@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   AGENT_CATALOG,
+  suggestNextStep,
   type AgentHealth,
   type AgentId,
   type Room,
@@ -131,6 +132,19 @@ export function RoundtableView({
       return `${prefix}@${token} `;
     });
     textareaRef.current?.focus();
+  };
+
+  const suggestion = useMemo(() => suggestNextStep(room.messages, running || sending), [room.messages, running, sending]);
+  const showSuggestion = Boolean(suggestion) && draft.length === 0;
+
+  const acceptSuggestion = () => {
+    if (!suggestion) return;
+    if (suggestion.kind === 'synthesize') void onSynthesize();
+    else if (suggestion.kind === 'promote') onPromoteToPipeline(suggestion.text);
+    else {
+      setDraft(suggestion.text);
+      textareaRef.current?.focus();
+    }
   };
 
   const handleSubmit = async () => {
@@ -351,7 +365,7 @@ export function RoundtableView({
             </button>
           </div>
         )}
-        <div className="mx-auto max-w-[800px] rounded-md border border-line bg-raised focus-within:border-fg-muted">
+        <div className="relative mx-auto max-w-[800px] rounded-md border border-line bg-raised focus-within:border-fg-muted">
           <textarea
             ref={textareaRef}
             rows={2}
@@ -359,14 +373,29 @@ export function RoundtableView({
             aria-label="输入讨论议题"
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (showSuggestion && !e.shiftKey && (e.key === 'Tab' || e.key === 'ArrowRight')) {
+                e.preventDefault();
+                acceptSuggestion();
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
-            placeholder="输入讨论议题，或用 @ 点名参与者…"
-            className="block w-full resize-none bg-transparent px-2.5 pt-2 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
+            placeholder={showSuggestion ? `${suggestion!.hint}` : '输入讨论议题，或用 @ 点名参与者…'}
+            className="block w-full resize-none bg-transparent px-2.5 pt-2 pr-16 text-sm text-fg placeholder:text-fg-muted focus:outline-none"
           />
+          {showSuggestion && (
+            <button
+              type="button"
+              onClick={acceptSuggestion}
+              title="接受建议的下一步（Tab / →）"
+              className="absolute right-2 top-2 rounded border border-line px-1.5 py-0.5 font-mono text-[10px] text-fg-muted hover:border-fg-subtle hover:text-fg"
+            >
+              Tab ⇥
+            </button>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 p-2">
             <div role="group" aria-label="快捷点名" className="flex flex-wrap items-center gap-1 text-[11px] text-fg-muted">

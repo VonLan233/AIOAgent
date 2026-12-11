@@ -195,13 +195,13 @@ export class PipelineEngine {
         });
 
         const feedback = i === startIndex ? firstStepFeedback : undefined;
-        const { systemPrompt, userPrompt } = buildPipelineStepPrompt(pipeline, i, feedback);
+        const { roleCard, userPrompt } = buildPipelineStepPrompt(pipeline, i, feedback);
 
         const message = await this.roundtable.executeAgentTurn({
           room,
           agentId: step.agentId,
           prompt: userPrompt,
-          systemPrompt,
+          roleCard,
           roleTag: `流水线 ${i + 1}/${pipeline.steps.length} · ${step.title}`,
           roundPhase: 'pipeline',
           pipelineStepId: step.stepId,

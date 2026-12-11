@@ -258,7 +258,17 @@ export function parseGeminiLine(line: string, state: ParserState): CliStreamEven
               : undefined;
       events.push({
         type: 'usage',
-        usage: { inputTokens, outputTokens, durationMs },
+        usage: {
+          inputTokens,
+          cachedInputTokens:
+            typeof usageObj?.cache_read_tokens === 'number'
+              ? usageObj.cache_read_tokens
+              : typeof usageObj?.cachedContentTokenCount === 'number'
+                ? usageObj.cachedContentTokenCount
+                : undefined,
+          outputTokens,
+          durationMs,
+        },
       });
     }
 

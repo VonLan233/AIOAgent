@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -260,6 +260,14 @@ export function PipelineView({
     }
   };
 
+  const latestSynthesis = useMemo(
+    () =>
+      [...room.messages]
+        .reverse()
+        .find((m) => m.roundPhase === 'synthesis' && m.status === 'done' && m.content.trim())?.content,
+    [room.messages]
+  );
+
   const pipeline = room.activePipeline;
   const activeStep = pipeline?.steps[selectedStepIdx];
   const activeStepMessage = activeStep
@@ -425,7 +433,19 @@ export function PipelineView({
                 rows={4}
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
-                placeholder="用大白话写下目标即可，例如：「按刚才圆桌的暗色方案重新整理这个工作台的 UI」或「给项目加上三栏对比视图」…"
+                onKeyDown={(e) => {
+                  // Tab / → on an empty goal pulls in the latest moderator plan and auto-plans it
+                  if (!goal && latestSynthesis && !e.shiftKey && (e.key === 'Tab' || e.key === 'ArrowRight')) {
+                    e.preventDefault();
+                    setGoal(latestSynthesis);
+                    void runAutoPlan(latestSynthesis);
+                  }
+                }}
+                placeholder={
+                  latestSynthesis
+                    ? '按 Tab ⇥ 带入最近一次圆桌主持人方案，自动拆解分工'
+                    : '用大白话写下目标即可，例如：「按刚才圆桌的暗色方案重新整理这个工作台的 UI」或「给项目加上三栏对比视图」…'
+                }
                 className="w-full rounded-md border border-line bg-bg p-3.5 text-sm leading-relaxed text-fg placeholder:text-fg-muted focus:border-fg-muted focus:outline-none"
               />
 

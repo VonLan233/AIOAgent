@@ -42,7 +42,10 @@ export interface ToolActivity {
 }
 
 export interface MessageUsage {
+  /** Total prompt tokens, cached ones included */
   inputTokens?: number;
+  /** Prompt tokens served from the provider's prompt cache */
+  cachedInputTokens?: number;
   outputTokens?: number;
   costUsd?: number;
   durationMs?: number;
@@ -255,3 +258,50 @@ export const AGENT_CATALOG: Record<AgentId, AgentDescriptor> = {
     loginHint: '在终端执行 agy 完成 Google Antigravity 官方登录',
   },
 };
+
+/**
+ * Grey "next step" hint shown in the empty composer; Tab accepts it.
+ * Pure function of room state — zero model calls, zero tokens.
+ */
+export type NextStepSuggestion =
+  | { kind: 'text'; hint: string; text: string }
+  | { kind: 'synthesize'; hint: string }
+  | { kind: 'promote'; hint: string; text: string };
+
+export function suggestNextStep(messages: RoomMessage[], running: boolean): NextStepSuggestion | null {
+  if (running) return null;
+  let topicIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].sender === 'user' && !isPipelineMessage(messages[i])) {
+      topicIdx = i;
+      break;
+    }
+  }
+  if (topicIdx === -1) {
+    const text = '审查当前工作区，找出最值得优先做的 3 项改进';
+    return { kind: 'text', hint: text, text };
+  }
+
+  const topic = messages[topicIdx];
+  const replies = messages
+    .slice(topicIdx + 1)
+    .filter((m) => m.sender !== 'user' && m.sender !== 'system' && !isPipelineMessage(m));
+  if (replies.some((m) => m.status === 'streaming')) return null;
+
+  const synthesis = [...replies].reverse().find((m) => m.roundPhase === 'synthesis' && m.status === 'done' && m.content.trim());
+  if (synthesis) {
+    return { kind: 'promote', hint: '转入分工流水线，按主持人方案落地执行', text: synthesis.content };
+  }
+
+  const done = replies.filter((m) => m.status === 'done' && m.content.trim());
+  if (done.length >= 2) return { kind: 'synthesize', hint: '让主持人综合各方观点，输出统一方案' };
+  if (done.length === 1) {
+    const name = AGENT_CATALOG[done[0].sender as AgentId].name;
+    return { kind: 'text', hint: `@all 请大家评估 ${name} 的方案`, text: `@all 请大家评估上面 ${name} 的方案，补充风险与改进` };
+  }
+  if (replies.length > 0) {
+    const preview = topic.content.length > 24 ? `${topic.content.slice(0, 24)}…` : topic.content;
+    return { kind: 'text', hint: `重新发送：${preview}`, text: topic.content };
+  }
+  return null;
+}

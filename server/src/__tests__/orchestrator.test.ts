@@ -57,8 +57,8 @@ describe('Pipeline prompt handoff builder', () => {
       ],
     };
 
-    const { systemPrompt, userPrompt } = buildPipelineStepPrompt(run, 1, 'Add unit tests too');
-    expect(systemPrompt).toContain('Codex CLI');
+    const { roleCard, userPrompt } = buildPipelineStepPrompt(run, 1, 'Add unit tests too');
+    expect(roleCard).toContain('Codex CLI');
     expect(userPrompt).toContain('Build auth module');
     expect(userPrompt).toContain('Human refined architecture spec');
     expect(userPrompt).not.toContain('Raw draft');

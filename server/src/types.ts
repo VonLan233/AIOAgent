@@ -22,6 +22,10 @@ export interface CliRunOptions {
   reasoningEffort?: ReasoningEffort;
   /** Pure-text phase (critique / synthesis / planner): disable tools & slash commands, don't re-scan the repo */
   textOnly?: boolean;
+  /** Restrict to read/search tools (read-only discussion phases) */
+  readOnlyTools?: boolean;
+  /** Skip the user's MCP servers and plugins for this call */
+  lean?: boolean;
   binaryPath: string;
   signal?: AbortSignal;
   onEvent: (event: CliStreamEvent) => void;

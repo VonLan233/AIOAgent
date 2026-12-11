@@ -1,5 +1,20 @@
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { CliAdapter, CliRunOptions, CliStreamEvent, ParserState } from '../types.js';
 import { runJsonlCliAdapter, safeJsonStringify } from './base.js';
+
+/**
+ * Plan mode is only a write guard for the full toolset. With no tools (text-only) or Read/Grep/Glob only,
+ * it does harm: its prompt tells the model to write a plan file, so with tools disabled it prints a fake
+ * `<invoke name="Write">` block into the answer instead.
+ */
+export function claudePermissionMode(opts: Pick<CliRunOptions, 'accessMode' | 'textOnly' | 'readOnlyTools'>): string {
+  if (opts.accessMode === 'workspace-write') return 'acceptEdits';
+  return opts.textOnly || opts.readOnlyTools ? 'default' : 'plan';
+}
+
+const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
 
 export function parseClaudeLine(line: string, state: ParserState): CliStreamEvent[] {
   let obj: Record<string, unknown>;
@@ -90,7 +105,13 @@ export function parseClaudeLine(line: string, state: ParserState): CliStreamEven
     events.push({
       type: 'usage',
       usage: {
-        inputTokens: typeof usageObj?.input_tokens === 'number' ? usageObj.input_tokens : undefined,
+        // Anthropic reports uncached / cache-write / cache-read separately; normalize to total + cached
+        inputTokens:
+          typeof usageObj?.input_tokens === 'number'
+            ? usageObj.input_tokens + num(usageObj.cache_creation_input_tokens) + num(usageObj.cache_read_input_tokens)
+            : undefined,
+        cachedInputTokens:
+          typeof usageObj?.cache_read_input_tokens === 'number' ? usageObj.cache_read_input_tokens : undefined,
         outputTokens: typeof usageObj?.output_tokens === 'number' ? usageObj.output_tokens : undefined,
         costUsd: typeof obj.total_cost_usd === 'number' ? obj.total_cost_usd : undefined,
         durationMs: typeof obj.duration_ms === 'number' ? obj.duration_ms : undefined,
@@ -108,6 +129,21 @@ export function parseClaudeLine(line: string, state: ParserState): CliStreamEven
   return events;
 }
 
+/**
+ * `--settings` JSON that turns off every plugin enabled in ~/.claude/settings.json for this call only.
+ * Returns undefined when nothing is enabled or the file is unreadable.
+ */
+export function disabledPluginsSettings(settingsPath = join(homedir(), '.claude', 'settings.json')): string | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as { enabledPlugins?: Record<string, unknown> };
+    const names = Object.keys(parsed.enabledPlugins ?? {});
+    if (names.length === 0) return undefined;
+    return JSON.stringify({ enabledPlugins: Object.fromEntries(names.map((n) => [n, false])) });
+  } catch {
+    return undefined;
+  }
+}
+
 export const claudeAdapter: CliAdapter = {
   id: 'claude',
   buildInvocation(opts: CliRunOptions) {
@@ -120,12 +156,24 @@ export const claudeAdapter: CliAdapter = {
       '--permission-prompts',
       'none',
       '--permission-mode',
-      opts.accessMode === 'workspace-write' ? 'acceptEdits' : 'plan',
+      claudePermissionMode(opts),
     ];
 
     // NOTE: never pass `--bare` — it ignores OAuth/keychain and would break the claude.ai login.
     if (opts.textOnly) {
       args.push('--tools', '', '--disable-slash-commands');
+    } else if (opts.readOnlyTools) {
+      args.push('--tools', 'Read,Grep,Glob', '--disable-slash-commands');
+    }
+    if (opts.lean) {
+      // Measured: user MCP servers + plugins (SessionStart hooks, skills) add ~8–20k uncached tokens per call
+      args.push('--strict-mcp-config');
+      const pluginsOff = disabledPluginsSettings();
+      if (pluginsOff) args.push('--settings', pluginsOff);
+    }
+    if (!opts.resumeSessionId) {
+      // Every workbench call is one-shot; don't litter ~/.claude/projects with throwaway sessions
+      args.push('--no-session-persistence');
     }
     if (opts.reasoningEffort) {
       args.push('--effort', opts.reasoningEffort);

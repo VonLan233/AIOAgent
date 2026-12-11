@@ -254,6 +254,12 @@ export const MessageCard = memo(function MessageCard({ message, onPromoteToPipel
                 {usage.inputTokens !== undefined && (
                   <div className="flex gap-1"><dt>输入</dt><dd>{usage.inputTokens} tok</dd></div>
                 )}
+                {usage.cachedInputTokens !== undefined && usage.inputTokens ? (
+                  <div className="flex gap-1">
+                    <dt>缓存命中</dt>
+                    <dd>{Math.round((usage.cachedInputTokens / usage.inputTokens) * 100)}%</dd>
+                  </div>
+                ) : null}
                 {usage.outputTokens !== undefined && (
                   <div className="flex gap-1"><dt>输出</dt><dd>{usage.outputTokens} tok</dd></div>
                 )}
