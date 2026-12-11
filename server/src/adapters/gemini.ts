@@ -340,6 +340,7 @@ export const geminiAdapter: CliAdapter = {
     if (opts.textOnly) {
       args.push('--disable-slash-commands');
     }
+    for (const dir of opts.extraDirs ?? []) args.push('--add-dir', dir);
     if (opts.reasoningEffort) {
       args.push('--effort', opts.reasoningEffort);
     }

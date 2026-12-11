@@ -8,11 +8,18 @@ import {
   type RoomMessage,
   type ServerWsEvent,
   type ToolActivity,
+  type FileRef,
+  wantsFileOutput,
 } from '@aioagent/shared';
+import { existsSync } from 'node:fs';
 import { CliRegistry, getAdapter } from '../adapters/registry.js';
+import { dirname } from 'node:path';
+import { collectOutputs, detectMediaTools, discoverSkills, type RoomFiles } from '../files.js';
 import type { LocalStore } from '../store/db.js';
 import {
+  buildCreativeCard,
   buildCritiquePrompt,
+  buildSkillsCard,
   buildDirectOrPositionPrompt,
   buildRoleCard,
   buildSynthesisPrompt,
@@ -20,6 +27,7 @@ import {
   parseMentions,
   resolveRunProfile,
   STABLE_SYSTEM_PROMPT,
+  withAttachments,
   withRoleCard,
 } from './context.js';
 
@@ -131,7 +139,8 @@ export class RoundtableEngine {
     private readonly store: LocalStore,
     private readonly registry: CliRegistry,
     private readonly runs: RunControllerManager,
-    private readonly broadcast: BroadcastFn
+    private readonly broadcast: BroadcastFn,
+    private readonly files: RoomFiles
   ) {}
 
   async executeAgentTurn(params: {
@@ -148,6 +157,10 @@ export class RoundtableEngine {
     messageId?: string;
     accessModeOverride?: Room['workspace']['accessMode'];
     modelOverride?: string;
+    /** Turn must produce files: gets its own output dir + media tool hints, results attached to the message */
+    creative?: boolean;
+    /** User attachments (images are also passed as vision input where supported) */
+    attachments?: FileRef[];
     signal: AbortSignal;
   }): Promise<RoomMessage> {
     const { room, agentId } = params;
@@ -193,7 +206,42 @@ export class RoundtableEngine {
 
     const adapter = getAdapter(agentId);
     const model = params.modelOverride ?? room.roundtable.modelOverrides?.[agentId];
-    const profile = resolveRunProfile(params.roundPhase ?? 'direct', accessMode, room.roundtable.costProfile);
+    const baseProfile = resolveRunProfile(params.roundPhase ?? 'direct', accessMode, room.roundtable.costProfile);
+
+    // File-producing turn: own output dir, shell access to detected media tools.
+    // In read-only rooms the CLI runs INSIDE the output dir so it can't write to the project.
+    const projectWritable = accessMode === 'workspace-write';
+    const outDir = params.creative ? this.files.outputDir(room.id, message.id) : undefined;
+    const mediaTools = outDir ? detectMediaTools() : {};
+    const uploads = this.files.uploadsDir(room.id);
+    const toolProfile = outDir ? { ...baseProfile, textOnly: false, readOnlyTools: false } : baseProfile;
+
+    // Workbench extensions (MCP / skills / plugins) only matter when the model can use tools
+    const ext = toolProfile.textOnly ? undefined : this.store.getCliSettings().extensions;
+    const skills = discoverSkills(ext?.skillDirs);
+    const profile = { ...toolProfile, lean: toolProfile.lean && !ext?.keepUserExtensions };
+
+    const roleCard = [
+      params.roleCard,
+      outDir ? buildCreativeCard(agentId, outDir, room.workspace.directory, projectWritable, mediaTools) : '',
+      buildSkillsCard(skills),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const extraDirs = [
+      existsSync(uploads) ? uploads : undefined,
+      outDir && projectWritable ? outDir : undefined,
+      ...new Set(skills.map((sk) => dirname(sk.path))),
+    ].filter((d): d is string => Boolean(d));
+    const allowCommands = outDir
+      ? [
+          ...new Set(
+            ['ffmpeg', 'ffprobe', 'python3', 'sips', 'mkdir', 'cp', 'ls', ...Object.values(mediaTools)].filter(
+              (c): c is string => Boolean(c)
+            )
+          ),
+        ]
+      : undefined;
     // Content is appended at flush time so the in-memory message (served by GET /api/rooms/:id)
     // always equals "everything already broadcast" — a client that loads mid-stream never double-applies.
     const deltas = createDeltaBuffer(room.id, message.id, (ev) => {
@@ -204,10 +252,14 @@ export class RoundtableEngine {
 
     try {
       const result = await adapter.run({
-        prompt: withRoleCard(params.prompt, params.roleCard),
+        prompt: withRoleCard(params.prompt, roleCard),
         systemPrompt: STABLE_SYSTEM_PROMPT,
-        cwd: room.workspace.directory,
-        accessMode,
+        cwd: outDir && !projectWritable ? outDir : room.workspace.directory,
+        accessMode: outDir ? 'workspace-write' : accessMode,
+        extraDirs,
+        extensions: ext,
+        images: params.attachments?.filter((a) => a.kind === 'image').map((a) => a.path),
+        allowCommands,
         model,
         ...profile,
         binaryPath: health.binaryPath,
@@ -259,6 +311,10 @@ export class RoundtableEngine {
       message.model = result.model ?? message.model;
       message.cliSessionId = result.sessionId ?? message.cliSessionId;
       message.usage = result.usage;
+      if (outDir) {
+        const produced = collectOutputs(this.files, outDir);
+        if (produced.length > 0) message.attachments = produced;
+      }
 
       if (result.aborted) {
         message.status = 'aborted';
@@ -281,12 +337,23 @@ export class RoundtableEngine {
     return message;
   }
 
-  async sendMessage(roomId: string, rawText: string, overrideMode?: 'parallel' | 'debate'): Promise<void> {
+  async sendMessage(
+    roomId: string,
+    rawText: string,
+    overrideMode?: 'parallel' | 'debate',
+    rawAttachments: FileRef[] = []
+  ): Promise<void> {
     const room = this.store.getRoom(roomId);
     if (!room) throw new Error(`找不到协作室 ${roomId}`);
 
     const text = rawText.trim();
-    if (!text) throw new Error('消息内容不能为空');
+    // Client-supplied paths are untrusted: keep only real files in this room's area, rebuilt server-side
+    const attachments = rawAttachments
+      .filter((a) => typeof a?.path === 'string' && this.files.owns(room.id, a.path))
+      .map((a) => this.files.ref(a.path));
+    if (!text && attachments.length === 0) throw new Error('消息内容不能为空');
+    const topic = withAttachments(text || '请查看并处理这些附件', attachments);
+    const creative = wantsFileOutput(text, attachments);
 
     // Auto-title brand new rooms from first message
     if (room.messages.length === 0 && room.title === '新建协作室') {
@@ -301,6 +368,7 @@ export class RoundtableEngine {
       sender: 'user',
       senderLabel: '你',
       content: text,
+      attachments: attachments.length > 0 ? attachments : undefined,
       tools: [],
       status: 'done',
       createdAt: now,
@@ -339,7 +407,7 @@ export class RoundtableEngine {
           phaseLabel: `定向呼叫 ${mentions.map((m) => AGENT_CATALOG[m].name).join('、')}`,
         });
 
-        const prompt = buildDirectOrPositionPrompt(text, priorHistory);
+        const prompt = buildDirectOrPositionPrompt(topic, priorHistory);
         await Promise.all(
           mentions.map((agentId) =>
             this.executeAgentTurn({
@@ -350,6 +418,8 @@ export class RoundtableEngine {
               roleTag: '定向回应',
               roundPhase: 'direct',
               topicId: userMessage.id,
+              creative,
+              attachments,
               signal,
             })
           )
@@ -386,7 +456,7 @@ export class RoundtableEngine {
           running: true,
           phaseLabel: `并行回应中（${activeParticipants.map((id) => AGENT_CATALOG[id].name).join(' · ')}）`,
         });
-        const prompt = buildDirectOrPositionPrompt(text, priorHistory);
+        const prompt = buildDirectOrPositionPrompt(topic, priorHistory);
         await Promise.all(
           activeParticipants.map((agentId) =>
             this.executeAgentTurn({
@@ -398,6 +468,8 @@ export class RoundtableEngine {
               roundNumber: 1,
               roundPhase: 'direct',
               topicId: userMessage.id,
+              creative,
+              attachments,
               signal,
             })
           )
@@ -414,7 +486,7 @@ export class RoundtableEngine {
         running: true,
         phaseLabel: '第 1 轮 / 各模型独立方案',
       });
-      const r1Prompt = buildDirectOrPositionPrompt(text, priorHistory);
+      const r1Prompt = buildDirectOrPositionPrompt(topic, priorHistory);
       const r1Messages = await Promise.all(
         activeParticipants.map((agentId) =>
           this.executeAgentTurn({
@@ -426,6 +498,8 @@ export class RoundtableEngine {
             roundNumber: 1,
             roundPhase: 'position',
             topicId: userMessage.id,
+            creative,
+            attachments,
             signal,
           })
         )
@@ -454,7 +528,7 @@ export class RoundtableEngine {
             this.executeAgentTurn({
               room,
               agentId,
-              prompt: buildCritiquePrompt(text, agentId, r1Success),
+              prompt: buildCritiquePrompt(topic, agentId, r1Success),
               roleCard: buildRoleCard(agentId, room, 'critique'),
               roleTag: '第 2 轮 · 交叉互评',
               roundNumber: 2,
@@ -488,7 +562,7 @@ export class RoundtableEngine {
       await this.executeAgentTurn({
         room,
         agentId: moderator,
-        prompt: buildSynthesisPrompt(text, r1Success, r2Success),
+        prompt: buildSynthesisPrompt(topic, r1Success, r2Success),
         roleCard: buildRoleCard(moderator, room, 'synthesis'),
         roleTag: `第 ${finalRoundNum} 轮 · 主持人综合方案`,
         roundNumber: finalRoundNum,

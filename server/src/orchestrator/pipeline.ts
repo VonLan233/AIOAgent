@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid';
 import {
   AGENT_CATALOG,
+  wantsFileOutput,
   type PipelineApproval,
   type PipelineRun,
   type PipelineStepConfig,
@@ -208,6 +209,7 @@ export class PipelineEngine {
           messageId,
           accessModeOverride: step.accessMode,
           modelOverride: step.model,
+          creative: wantsFileOutput(`${step.title} ${step.rolePrompt}`),
           signal,
         });
 
@@ -215,7 +217,10 @@ export class PipelineEngine {
         if (currentRoom?.activePipeline !== pipeline || step.messageId !== messageId || step.status !== 'running') {
           return;
         }
-        step.output = message.content;
+        // Hand produced files to downstream steps by path
+        step.output = message.attachments?.length
+          ? `${message.content}\n\n【本步产出文件】\n${message.attachments.map((a) => `- ${a.name}：${a.path}`).join('\n')}`
+          : message.content;
         step.completedAt = new Date().toISOString();
 
         if (message.status === 'aborted' || signal.aborted) {

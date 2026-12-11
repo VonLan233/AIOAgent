@@ -3,6 +3,7 @@ import {
   isPipelineMessage,
   type AgentId,
   type CostProfile,
+  type FileRef,
   type PipelineRun,
   type Room,
   type RoomMessage,
@@ -247,4 +248,55 @@ export function buildPipelineStepPrompt(
     roleCard,
     userPrompt: parts.join('\n\n'),
   };
+}
+
+/** Topic text the models see: the user's words plus absolute paths of any attachments. */
+export function withAttachments(text: string, attachments: FileRef[] = []): string {
+  if (attachments.length === 0) return text;
+  const list = attachments.map((a) => `- ${a.name}（${a.kind}）：${a.path}`).join('\n');
+  return `${text}\n\n【附件】（可直接读取以下路径）\n${list}`;
+}
+
+/**
+ * Extra role-card section for turns that must PRODUCE files: where to save them and which local tools
+ * exist. Only detected tools are listed, so the model never tries a missing binary.
+ */
+export function buildCreativeCard(
+  agentId: AgentId,
+  outDir: string,
+  projectDir: string,
+  projectWritable: boolean,
+  tools: { ffmpeg?: string; ffprobe?: string; blender?: string; python3?: string }
+): string {
+  const lines = [
+    `【产出文件】把本次生成的所有文件保存到目录：${outDir}`,
+    '保存后会自动展示给用户，不要只给文字描述；文件名用简短英文。回复里简要说明产出了什么。',
+  ];
+  const kit: string[] = [];
+  if (tools.ffmpeg) kit.push(`ffmpeg${tools.ffprobe ? ' / ffprobe' : ''}：视频与音频的剪辑、转码、拼接、加字幕，产出 mp4`);
+  if (tools.blender) {
+    kit.push(
+      `Blender 无头模式：\`"${tools.blender}" -b --python 脚本.py\`。建模后导出 .glb，并用 Blender 再渲染一张 preview.png 预览图`
+    );
+  }
+  if (tools.python3) kit.push('python3（含 PIL）：图片处理与程序化绘图');
+  if (kit.length > 0) lines.push(`本机可用工具：\n${kit.map((k) => `- ${k}`).join('\n')}`);
+  lines.push(
+    agentId === 'claude'
+      ? '你没有原生生图能力：图片请用 SVG 或 PIL 程序化绘制。'
+      : '需要生成图片时，优先使用你自带的图片生成能力，并把结果复制到上述目录。'
+  );
+  lines.push(
+    projectWritable
+      ? `项目目录 ${projectDir} 可按需求修改；若用户要求把文件放进项目，同时在上述目录保留一份副本以便预览。`
+      : `项目目录 ${projectDir} 只作参考，不要修改。`
+  );
+  return lines.join('\n');
+}
+
+/** Skill index for the role card: names + one-line descriptions only; the model reads SKILL.md on demand. */
+export function buildSkillsCard(skills: { name: string; description: string; path: string }[]): string {
+  if (skills.length === 0) return '';
+  const list = skills.map((s) => `- ${s.name}：${s.description || '（无描述）'}（${s.path}）`).join('\n');
+  return `【可用技能】任务与某个技能相关时，先读取它的 SKILL.md 并按其中步骤执行；无关则忽略。\n${list}`;
 }

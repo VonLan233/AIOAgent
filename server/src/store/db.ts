@@ -77,6 +77,8 @@ export class LocalStore {
   updateCliSettings(next: CliSettings): CliSettings {
     this.data.cliSettings = {
       customPaths: { ...this.data.cliSettings.customPaths, ...next.customPaths },
+      // Partial updates (e.g. the CLI-path modal) must not wipe extensions
+      extensions: next.extensions ?? this.data.cliSettings.extensions,
     };
     this.save();
     return this.data.cliSettings;

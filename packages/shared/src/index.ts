@@ -41,6 +41,42 @@ export interface ToolActivity {
   status: 'running' | 'done' | 'error';
 }
 
+export type FileKind = 'image' | 'video' | 'audio' | 'model' | 'other';
+
+/** A file attached by the user or produced by an agent; served at `url`. */
+export interface FileRef {
+  name: string;
+  /** Absolute path on this machine (what the CLIs read) */
+  path: string;
+  url: string;
+  size: number;
+  kind: FileKind;
+}
+
+const FILE_KIND_BY_EXT: Record<string, FileKind> = {
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', svg: 'image', bmp: 'image',
+  mp4: 'video', mov: 'video', webm: 'video', mkv: 'video', m4v: 'video',
+  mp3: 'audio', wav: 'audio', m4a: 'audio', aac: 'audio', flac: 'audio', ogg: 'audio',
+  glb: 'model', gltf: 'model', obj: 'model', stl: 'model', fbx: 'model', blend: 'model', usdz: 'model',
+};
+
+export function fileKindOf(name: string): FileKind {
+  return FILE_KIND_BY_EXT[name.split('.').pop()?.toLowerCase() ?? ''] ?? 'other';
+}
+
+/**
+ * Does this request ask the agent to PRODUCE files (image / video / 3D / audio …)?
+ * ponytail: keyword heuristic; a false positive only grants a scratch output dir, a miss means text-only.
+ */
+export function wantsFileOutput(text: string, attachments: FileRef[] = []): boolean {
+  // Uploading a video / audio / 3D file is itself a strong signal that something should be produced from it
+  if (attachments.some((a) => a.kind === 'video' || a.kind === 'audio' || a.kind === 'model')) return true;
+  return (
+    /(生成|画|绘制|做|制作|渲染|导出|剪辑|剪|裁剪|拼接|合成|转码|压缩|配乐|加字幕|建模|设计)[^。？?\n]{0,12}(图|插画|海报|logo|图标|头像|壁纸|视频|动画|gif|音频|音乐|配音|模型|场景|3D|三维)/i.test(text) ||
+    /\.(mp4|mov|webm|gif|png|jpe?g|webp|glb|gltf|stl|obj|wav|mp3)\b|ffmpeg|blender/i.test(text)
+  );
+}
+
 export interface MessageUsage {
   /** Total prompt tokens, cached ones included */
   inputTokens?: number;
@@ -70,6 +106,8 @@ export interface RoomMessage {
   model?: string;
   cliSessionId?: string;
   usage?: MessageUsage;
+  /** User uploads (on user messages) or files the agent produced (on agent messages) */
+  attachments?: FileRef[];
   createdAt: string;
   updatedAt: string;
 }
@@ -174,8 +212,35 @@ export interface Room {
   updatedAt: string;
 }
 
+/** One MCP server, declared once and translated to each CLI's own config format. */
+export interface McpServerSpec {
+  /** stdio server: executable + args */
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  /** http server */
+  url?: string;
+}
+
+/**
+ * Standard extension config shared by all CLIs.
+ *   mcpServers        → Claude `--mcp-config`, Codex `-c mcp_servers.*` (agy: configure via `agy mcp add`)
+ *   skillDirs         → folders with SKILL.md (or folders of them); listed in the role card for all CLIs
+ *   claudePluginDirs  → Claude `--plugin-dir`
+ *   keepUserExtensions → don't strip the user's own installed MCP servers / plugins in eco mode
+ */
+export interface ExtensionsConfig {
+  mcpServers?: Record<string, McpServerSpec>;
+  skillDirs?: string[];
+  claudePluginDirs?: string[];
+  keepUserExtensions?: boolean;
+}
+
+export const MCP_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+
 export interface CliSettings {
   customPaths: Partial<Record<AgentId, string>>;
+  extensions?: ExtensionsConfig;
 }
 
 export function toRoomSummary(room: Room): Room {

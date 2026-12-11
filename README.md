@@ -30,6 +30,43 @@
 - **人工审批闸门**：可在暂停时编辑交接稿、带意见重做本步或跳过；审批使用乐观锁校验，过期的审批请求会被拒绝。
 - 流水线完成后，可以基于最终审查结论 **发起新圆桌** 或 **新流水线**，继续迭代。
 
+### 文件、图片、视频与 3D
+
+- **附件**：点击输入框左下角的回形针，或直接把文件拖进输入框、粘贴截图，即可附上图片、视频、音频、3D 模型等文件。附件的本机路径会写进提示词；图片还会作为视觉输入传给 Codex（`-i`）。
+- **产出文件**：如果请求里要「生成 / 画 / 剪辑 / 渲染 / 建模…」图片、视频、音频或模型，或者附件是视频、音频、模型，这一轮会分配一个独立的产物目录。模型生成的文件会自动挂到回复下方：图片直接显示，视频、音频可以在线播放，`.glb` 等其他文件提供下载。
+- **可用工具**：工作台会自动检测本机的 `ffmpeg`/`ffprobe`、Blender（无头模式，建模后导出 `.glb` 并渲染 `preview.png` 预览图）和 `python3`，并把它们写进任务说明。Claude 在无人值守模式下会预先批准这些命令；Codex 与 AGY 优先使用自带的生图能力。
+- **只读房间**：CLI 会在产物目录内运行，不会改动项目；可写房间则可以按需求修改项目。
+- **流水线**：上一步的产物路径会自动交给下一步。
+- 文件保存在 `.aioagent/files/<房间ID>/` 下（`uploads/` 存放附件，`outputs/<消息ID>/` 存放产物），删除房间时一并删除。
+
+实测（一次调用）：Claude 用 ffmpeg 把上传的视频剪成 GIF，约 $0.13；Codex 自带生图生成透明背景图标；Claude 用 Blender 建低多边形树，产出 `.glb` 和渲染预览图。
+
+### 扩展配置（MCP / Skill / 插件）
+
+一份标准配置同时作用于三家 CLI。可以在左下角「本地官方 CLI 状态」→「扩展配置」里编辑，也可以调用 `GET/PUT /api/settings/extensions`：
+
+```json
+{
+  "mcpServers": {
+    "fetch": { "command": "uvx", "args": ["mcp-server-fetch"], "env": {} },
+    "docs":  { "url": "https://example.com/mcp" }
+  },
+  "skillDirs": ["~/.claude/skills"],
+  "claudePluginDirs": [],
+  "keepUserExtensions": false
+}
+```
+
+| 字段 | Claude | Codex | AGY |
+|---|---|---|---|
+| `mcpServers` | `--mcp-config`，并预先批准 `mcp__<名称>` 工具 | `-c mcp_servers.<名称>.*` | 不支持按次传入，请用 `agy mcp add` |
+| `skillDirs`：含 `SKILL.md` 的目录或其上级目录 | 只把技能名称和描述写进任务说明，并加 `--add-dir`，模型按需读取 `SKILL.md` | 同左 | 同左 |
+| `claudePluginDirs` | `--plugin-dir` | — | — |
+| `keepUserExtensions` | 为 `true` 时，省流模式也保留本机已装的插件与 MCP | — | — |
+
+- MCP 名称只能包含字母、数字、`_` 和 `-`，并且必须提供 `command` 或 http(s) `url`，否则保存时会被拒绝。
+- 纯文本阶段（互评、综合、自动拆解）不加载任何扩展，以免增加 token 消耗。
+
 ### 工作区
 
 - 每个协作室绑定一个本地项目目录，并可在「只读」与「允许写入」之间切换。
@@ -119,6 +156,7 @@ AIOAgent/
 │   └── src/
 │       ├── index.ts          # HTTP 路由与 WS 广播入口
 │       ├── types.ts          # CLI 适配器接口
+│       ├── files.ts          # 附件/产物目录、媒体工具检测、Skill 发现
 │       ├── adapters/         # 各 CLI 的启动参数与 JSONL 流解析
 │       │   ├── base.ts       #   进程管理、中止、环境变量清理
 │       │   ├── claude.ts

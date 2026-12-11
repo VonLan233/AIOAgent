@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CliAdapter, CliRunOptions, CliStreamEvent, ParserState } from '../types.js';
-import { runJsonlCliAdapter, safeJsonStringify } from './base.js';
+import { runJsonlCliAdapter, safeJsonStringify, validMcpServers } from './base.js';
 
 /**
  * Plan mode is only a write guard for the full toolset. With no tools (text-only) or Read/Grep/Glob only,
@@ -171,6 +171,20 @@ export const claudeAdapter: CliAdapter = {
       const pluginsOff = disabledPluginsSettings();
       if (pluginsOff) args.push('--settings', pluginsOff);
     }
+    for (const dir of opts.extraDirs ?? []) args.push('--add-dir', dir);
+
+    const mcp = validMcpServers(opts.extensions);
+    if (mcp.length > 0) {
+      const servers = Object.fromEntries(
+        mcp.map(([name, s]) => [name, s.url ? { type: 'http', url: s.url } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }])
+      );
+      args.push('--mcp-config', JSON.stringify({ mcpServers: servers }));
+    }
+    for (const dir of opts.extensions?.claudePluginDirs ?? []) args.push('--plugin-dir', dir);
+
+    // Headless runs can't answer permission prompts: pre-approve only the media tools + workbench MCP servers
+    const allowed = [...(opts.allowCommands ?? []).map((cmd) => `Bash(${cmd}:*)`), ...mcp.map(([name]) => `mcp__${name}`)];
+    if (allowed.length > 0) args.push('--allowedTools', ...allowed);
     if (!opts.resumeSessionId) {
       // Every workbench call is one-shot; don't litter ~/.claude/projects with throwaway sessions
       args.push('--no-session-persistence');

@@ -1,4 +1,6 @@
-import { existsSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { pipeline as streamPipeline } from 'node:stream/promises';
+import type { Readable } from 'node:stream';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
@@ -12,6 +14,8 @@ import {
   toRoomSummary,
   type AgentId,
   type CliSettings,
+  type ExtensionsConfig,
+  type FileRef,
   type OrchestrationMode,
   type PipelineApproval,
   type PipelineStepConfig,
@@ -25,6 +29,9 @@ import { autoPlanPipeline } from './orchestrator/planner.js';
 import { createRunControllerManager, RoundtableEngine } from './orchestrator/roundtable.js';
 import { PIPELINE_TEMPLATES } from './orchestrator/templates.js';
 import { LocalStore } from './store/db.js';
+import { discoverSkills, RoomFiles, safeFileName } from './files.js';
+import { validMcpServers } from './adapters/base.js';
+import { nanoid } from 'nanoid';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_ROOT = resolve(__dirname, '../..');
@@ -50,7 +57,14 @@ async function main() {
     }
   };
 
-  const roundtableEngine = new RoundtableEngine(store, registry, runManager, broadcast);
+  const files = new RoomFiles(join(WORKSPACE_ROOT, '.aioagent', 'files'));
+  const roundtableEngine = new RoundtableEngine(store, registry, runManager, broadcast, files);
+
+  // Uploads arrive as a raw stream (no multipart dependency); the handler pipes it straight to disk.
+  app.addContentTypeParser('application/octet-stream', (_req, payload, done) => done(null, payload));
+
+  // Uploaded + generated files, read-only, with Range support so <video> can seek.
+  await app.register(fastifyStatic, { root: files.root, prefix: '/files/', decorateReply: false });
   const pipelineEngine = new PipelineEngine(store, roundtableEngine, runManager, broadcast);
 
   // Initial CLI health detection
@@ -104,6 +118,31 @@ async function main() {
     const agents = await registry.checkAll(updated);
     broadcast({ type: 'health:updated', agents });
     return { cliSettings: updated, agents };
+  });
+
+  // Standard extension config (MCP servers / skills / Claude plugins), shared by all CLIs
+  app.get('/api/settings/extensions', async () => ({
+    extensions: store.getCliSettings().extensions ?? {},
+    skills: discoverSkills(store.getCliSettings().extensions?.skillDirs),
+  }));
+
+  app.put<{ Body: ExtensionsConfig }>('/api/settings/extensions', async (req, reply) => {
+    const body = req.body ?? {};
+    const badMcp = Object.keys(body.mcpServers ?? {}).filter(
+      (n) => !validMcpServers({ mcpServers: { [n]: body.mcpServers![n] } }).length
+    );
+    if (badMcp.length > 0) {
+      return reply.code(400).send({ error: `MCP 配置无效（名称只能含字母数字_-，且需 command 或 http(s) url）：${badMcp.join(', ')}` });
+    }
+    const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []);
+    const extensions: ExtensionsConfig = {
+      mcpServers: body.mcpServers ?? {},
+      skillDirs: strings(body.skillDirs),
+      claudePluginDirs: strings(body.claudePluginDirs),
+      keepUserExtensions: Boolean(body.keepUserExtensions),
+    };
+    store.updateCliSettings({ customPaths: {}, extensions });
+    return { extensions, skills: discoverSkills(extensions.skillDirs) };
   });
 
   // Pipeline templates
@@ -179,6 +218,7 @@ async function main() {
   app.delete<{ Params: { id: string } }>('/api/rooms/:id', async (req) => {
     runManager.abort(req.params.id);
     const deleted = store.deleteRoom(req.params.id);
+    if (deleted) rmSync(files.roomDir(req.params.id), { recursive: true, force: true });
     return { deleted };
   });
 
@@ -199,17 +239,18 @@ async function main() {
   // Roundtable send message
   app.post<{
     Params: { id: string };
-    Body: { text: string; modeOverride?: 'parallel' | 'debate' };
+    Body: { text: string; modeOverride?: 'parallel' | 'debate'; attachments?: FileRef[] };
   }>('/api/rooms/:id/roundtable/send', async (req, reply) => {
     const room = store.getRoom(req.params.id);
     if (!room) return reply.code(404).send({ error: 'Room not found' });
-    if (!req.body?.text?.trim()) {
+    const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (!req.body?.text?.trim() && attachments.length === 0) {
       return reply.code(400).send({ error: 'Message text is required' });
     }
 
     // Run async while streaming over WebSocket
     void roundtableEngine
-      .sendMessage(room.id, req.body.text, req.body.modeOverride)
+      .sendMessage(room.id, req.body.text ?? '', req.body.modeOverride, attachments)
       .catch((err) => {
         broadcast({
           type: 'error',
@@ -220,6 +261,21 @@ async function main() {
 
     return { accepted: true };
   });
+
+  // Upload one attachment: raw body, original name in ?name=
+  app.post<{ Params: { id: string }; Querystring: { name?: string } }>(
+    '/api/rooms/:id/files',
+    async (req, reply) => {
+      const room = store.getRoom(req.params.id);
+      if (!room) return reply.code(404).send({ error: 'Room not found' });
+      if (!req.body) return reply.code(400).send({ error: '请以 application/octet-stream 上传文件内容' });
+      const dir = files.uploadsDir(room.id);
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, `${nanoid(6)}-${safeFileName(req.query.name ?? 'file')}`);
+      await streamPipeline(req.body as Readable, createWriteStream(path));
+      return { file: files.ref(path) };
+    }
+  );
 
   // Trigger Moderator synthesis on latest roundtable replies
   app.post<{ Params: { id: string } }>('/api/rooms/:id/roundtable/synthesize', async (req, reply) => {

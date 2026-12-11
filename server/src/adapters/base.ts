@@ -1,7 +1,16 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import type { MessageUsage } from '@aioagent/shared';
+import { MCP_NAME_PATTERN, type ExtensionsConfig, type McpServerSpec, type MessageUsage } from '@aioagent/shared';
 import type { CliAdapter, CliRunOptions, CliRunResult, CliStreamEvent, ParserState } from '../types.js';
+
+/** MCP servers safe to pass on a command line: identifier-like name and a command or http(s) URL. */
+export function validMcpServers(ext?: ExtensionsConfig): [string, McpServerSpec][] {
+  return Object.entries(ext?.mcpServers ?? {}).filter(
+    ([name, s]) =>
+      MCP_NAME_PATTERN.test(name) &&
+      (typeof s?.command === 'string' ? s.command.trim() !== '' : typeof s?.url === 'string' && /^https?:\/\//.test(s.url))
+  );
+}
 
 export function createParserState(): ParserState {
   return {

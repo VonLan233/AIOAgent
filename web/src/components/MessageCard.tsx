@@ -14,7 +14,36 @@ import {
   User,
   Wrench,
 } from 'lucide-react';
-import { AGENT_CATALOG, type AgentId, type RoomMessage } from '@aioagent/shared';
+import { AGENT_CATALOG, type AgentId, type FileRef, type RoomMessage } from '@aioagent/shared';
+
+// ponytail: 3D files get a download link only; the agent is told to render a preview.png alongside.
+function Attachments({ files }: { files?: FileRef[] }) {
+  if (!files?.length) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {files.map((f) =>
+        f.kind === 'image' ? (
+          <a key={f.url} href={f.url} target="_blank" rel="noreferrer" title={f.name}>
+            <img src={f.url} alt={f.name} loading="lazy" className="max-h-64 max-w-full rounded border border-line" />
+          </a>
+        ) : f.kind === 'video' ? (
+          <video key={f.url} src={f.url} controls preload="metadata" className="max-h-72 max-w-full rounded border border-line" />
+        ) : f.kind === 'audio' ? (
+          <audio key={f.url} src={f.url} controls className="max-w-full" />
+        ) : (
+          <a
+            key={f.url}
+            href={f.url}
+            download={f.name}
+            className="inline-flex items-center gap-1 rounded border border-line px-2 py-1 text-xs text-fg-muted hover:text-fg"
+          >
+            {f.kind === 'model' ? '🧊' : '📄'} {f.name} · {(f.size / 1024).toFixed(0)} KB
+          </a>
+        )
+      )}
+    </div>
+  );
+}
 
 interface MessageCardProps {
   message: RoomMessage;
@@ -126,6 +155,7 @@ export const MessageCard = memo(function MessageCard({ message, onPromoteToPipel
             <User className="h-3.5 w-3.5" />
           </div>
           <div className="wrap-anywhere whitespace-pre-wrap leading-relaxed">{message.content}</div>
+          <Attachments files={message.attachments} />
         </div>
       </div>
     );
@@ -237,6 +267,7 @@ export const MessageCard = memo(function MessageCard({ message, onPromoteToPipel
           <span>正在调用本地官方 CLI（{descriptor.cliCommand}）等待首字输出…</span>
         </div>
       ) : null}
+      <Attachments files={message.attachments} />
 
       {(tools.length > 0 || usage) && (
         <details className="group mt-2 text-xs text-fg-muted">

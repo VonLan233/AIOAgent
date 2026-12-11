@@ -667,8 +667,8 @@ export function App() {
                 onUpdateRoundtable={(patch) =>
                   void api.updateRoom(activeRoom.id, { roundtable: patch })
                 }
-                onSend={async (text) => {
-                  await api.sendRoundtable(activeRoom.id, text);
+                onSend={async (text, attachments) => {
+                  await api.sendRoundtable(activeRoom.id, text, attachments);
                 }}
                 onSynthesize={async () => {
                   await api.synthesizeRoundtable(activeRoom.id);

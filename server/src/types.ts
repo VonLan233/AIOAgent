@@ -1,4 +1,4 @@
-import type { AgentId, MessageUsage, WorkspaceAccessMode } from '@aioagent/shared';
+import type { AgentId, ExtensionsConfig, MessageUsage, WorkspaceAccessMode } from '@aioagent/shared';
 
 export type CliStreamEvent =
   | { type: 'init'; sessionId?: string; model?: string }
@@ -26,6 +26,14 @@ export interface CliRunOptions {
   readOnlyTools?: boolean;
   /** Skip the user's MCP servers and plugins for this call */
   lean?: boolean;
+  /** Extra directories the CLI may access (uploads, output dir) */
+  extraDirs?: string[];
+  /** Image files to attach as vision input where the CLI supports it (Codex `-i`) */
+  images?: string[];
+  /** Workbench-level MCP servers / plugins (skills are injected via the prompt instead) */
+  extensions?: ExtensionsConfig;
+  /** Executables pre-approved for shell use in headless mode (Claude `--allowedTools Bash(x:*)`) */
+  allowCommands?: string[];
   binaryPath: string;
   signal?: AbortSignal;
   onEvent: (event: CliStreamEvent) => void;

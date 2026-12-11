@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CliAdapter, CliRunOptions, CliStreamEvent, ParserState } from '../types.js';
-import { runJsonlCliAdapter, safeJsonStringify } from './base.js';
+import { runJsonlCliAdapter, safeJsonStringify, validMcpServers } from './base.js';
 
 function unwrapNestedErrorMessage(raw: string): string {
   try {
@@ -266,6 +266,8 @@ export const codexAdapter: CliAdapter = {
   buildInvocation(opts: CliRunOptions) {
     const args: string[] = [
       'exec',
+      // `-i` is variadic, so it must be followed by another flag, never by the trailing `-`
+      ...(opts.images ?? []).flatMap((img) => ['-i', img]),
       '--json',
       '--skip-git-repo-check',
       '-c',
@@ -275,6 +277,21 @@ export const codexAdapter: CliAdapter = {
       '-s',
       opts.accessMode === 'workspace-write' ? 'workspace-write' : 'read-only',
     ];
+
+    for (const dir of opts.extraDirs ?? []) args.push('--add-dir', dir);
+    // Workbench MCP servers as config overrides (JSON strings/arrays are valid TOML values)
+    for (const [name, s] of validMcpServers(opts.extensions)) {
+      const key = `mcp_servers.${name}`;
+      if (s.url) {
+        args.push('-c', `${key}.url=${JSON.stringify(s.url)}`);
+        continue;
+      }
+      args.push('-c', `${key}.command=${JSON.stringify(s.command)}`, '-c', `${key}.args=${JSON.stringify(s.args ?? [])}`);
+      const env = Object.entries(s.env ?? {});
+      if (env.length > 0) {
+        args.push('-c', `${key}.env={${env.map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(',')}}`);
+      }
+    }
 
     // Override ~/.codex/config.toml (often `xhigh`) for cheap phases; undefined keeps the user's default.
     if (opts.reasoningEffort) {

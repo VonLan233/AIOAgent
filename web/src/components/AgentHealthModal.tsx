@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { AGENT_CATALOG, type AgentHealth, type AgentId, type CliSettings } from '@aioagent/shared';
+import { ExtensionsPanel } from './ExtensionsPanel';
 
 interface AgentHealthModalProps {
   open: boolean;
@@ -186,6 +187,7 @@ export function AgentHealthModal({
               </div>
             </div>
           ))}
+          <ExtensionsPanel />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3.5">

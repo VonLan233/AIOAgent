@@ -4,6 +4,8 @@ import {
   ArrowDown,
   AtSign,
   Loader2,
+  Paperclip,
+  X,
   Send,
   Sparkles,
   Square,
@@ -14,10 +16,12 @@ import {
   suggestNextStep,
   type AgentHealth,
   type AgentId,
+  type FileRef,
   type Room,
   type RoomMessage,
   type RoundtableSettings,
 } from '@aioagent/shared';
+import { api } from '../api';
 import { MessageCard } from './MessageCard';
 
 interface RoundtableViewProps {
@@ -26,7 +30,7 @@ interface RoundtableViewProps {
   running: boolean;
   phaseLabel?: string;
   onUpdateRoundtable: (patch: Partial<RoundtableSettings>) => void;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, attachments: FileRef[]) => Promise<void>;
   onSynthesize: () => Promise<void>;
   onAbort: () => Promise<void>;
   onClear: () => Promise<void>;
@@ -63,6 +67,23 @@ export function RoundtableView({
   const [draft, setDraft] = useState('');
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState<FileRef[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const addFiles = async (files: Iterable<File>) => {
+    for (const file of files) {
+      setUploading((n) => n + 1);
+      try {
+        const ref = await api.uploadFile(room.id, file);
+        setAttachments((list) => [...list, ref]);
+      } catch (err) {
+        setDraftNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUploading((n) => n - 1);
+      }
+    }
+  };
   const feedRef = useRef<HTMLDivElement>(null);
   /** Auto-follow only while the reader is at (or near) the bottom; scrolling up pauses it. */
   const stickToBottomRef = useRef(true);
@@ -135,7 +156,7 @@ export function RoundtableView({
   };
 
   const suggestion = useMemo(() => suggestNextStep(room.messages, running || sending), [room.messages, running, sending]);
-  const showSuggestion = Boolean(suggestion) && draft.length === 0;
+  const showSuggestion = Boolean(suggestion) && draft.length === 0 && attachments.length === 0;
 
   const acceptSuggestion = () => {
     if (!suggestion) return;
@@ -149,13 +170,15 @@ export function RoundtableView({
 
   const handleSubmit = async () => {
     const text = draft.trim();
-    if (!text || running || sending) return;
+    if ((!text && attachments.length === 0) || uploading > 0 || running || sending) return;
+    const files = attachments;
     setSending(true);
     stickToBottomRef.current = true;
     setDraft('');
+    setAttachments([]);
     setDraftNotice(null);
     try {
-      await onSend(text);
+      await onSend(text, files);
     } finally {
       setSending(false);
     }
@@ -365,13 +388,49 @@ export function RoundtableView({
             </button>
           </div>
         )}
-        <div className="relative mx-auto max-w-[800px] rounded-md border border-line bg-raised focus-within:border-fg-muted">
+        <div
+          className="relative mx-auto max-w-[800px] rounded-md border border-line bg-raised focus-within:border-fg-muted"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            if (e.dataTransfer.files.length === 0) return;
+            e.preventDefault();
+            void addFiles(e.dataTransfer.files);
+          }}
+        >
+          {(attachments.length > 0 || uploading > 0) && (
+            <div className="flex flex-wrap gap-1.5 px-2.5 pt-2">
+              {attachments.map((a) => (
+                <span key={a.path} className="inline-flex max-w-56 items-center gap-1 rounded border border-line bg-bg px-1.5 py-0.5 text-[11px] text-fg-muted">
+                  {a.kind === 'image' && <img src={a.url} alt="" className="size-4 rounded-sm object-cover" />}
+                  <span className="truncate">{a.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${a.name}`}
+                    onClick={() => setAttachments((list) => list.filter((x) => x.path !== a.path))}
+                    className="hover:text-fg"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
+              {uploading > 0 && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-fg-muted">
+                  <Loader2 className="size-3 animate-spin" />上传中…
+                </span>
+              )}
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             rows={2}
             value={draft}
             aria-label="输入讨论议题"
             onChange={(e) => setDraft(e.target.value)}
+            onPaste={(e) => {
+              if (e.clipboardData.files.length === 0) return;
+              e.preventDefault();
+              void addFiles(e.clipboardData.files);
+            }}
             onKeyDown={(e) => {
               if (showSuggestion && !e.shiftKey && (e.key === 'Tab' || e.key === 'ArrowRight')) {
                 e.preventDefault();
@@ -399,6 +458,24 @@ export function RoundtableView({
 
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 p-2">
             <div role="group" aria-label="快捷点名" className="flex flex-wrap items-center gap-1 text-[11px] text-fg-muted">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="添加附件（也可拖入或粘贴）：图片、视频、音频、3D 模型等"
+                className="rounded-md p-1 hover:bg-line hover:text-fg"
+              >
+                <Paperclip className="size-3.5" />
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) void addFiles(Array.from(e.target.files));
+                  e.target.value = '';
+                }}
+              />
               <AtSign aria-hidden="true" className="size-3" />
               {(['claude', 'codex', 'gemini', 'all'] as const).map((token) => (
                 <button
@@ -429,7 +506,7 @@ export function RoundtableView({
               <button
                 type="button"
                 onClick={() => void (running ? onAbort() : handleSubmit())}
-                disabled={!running && (!draft.trim() || sending)}
+                disabled={!running && ((!draft.trim() && attachments.length === 0) || uploading > 0 || sending)}
                 className={`inline-flex min-w-17 items-center justify-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium ${
                   running ? 'bg-err/15 text-fg hover:bg-err/25' : 'bg-fg text-bg hover:bg-fg/90 disabled:opacity-40'
                 }`}

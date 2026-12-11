@@ -1,6 +1,8 @@
 import type {
   AgentHealth,
   CliSettings,
+  ExtensionsConfig,
+  FileRef,
   OrchestrationMode,
   PipelineApproval,
   PipelineRun,
@@ -11,6 +13,12 @@ import type {
   ServerWsEvent,
   WorkspaceConfig,
 } from '@aioagent/shared';
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  path: string;
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -27,6 +35,14 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () =>
     request<{ agents: AgentHealth[]; cliSettings: CliSettings }>('/api/agents/health'),
+
+  getExtensions: () => request<{ extensions: ExtensionsConfig; skills: SkillInfo[] }>('/api/settings/extensions'),
+
+  saveExtensions: (extensions: ExtensionsConfig) =>
+    request<{ extensions: ExtensionsConfig; skills: SkillInfo[] }>('/api/settings/extensions', {
+      method: 'PUT',
+      body: JSON.stringify(extensions),
+    }),
 
   saveCliSettings: (cliSettings: CliSettings) =>
     request<{ cliSettings: CliSettings; agents: AgentHealth[] }>('/api/settings/cli', {
@@ -67,11 +83,21 @@ export const api = {
   clearRoom: (roomId: string) =>
     request<{ room: Room }>(`/api/rooms/${roomId}/clear`, { method: 'POST', body: '{}' }),
 
-  sendRoundtable: (roomId: string, text: string, modeOverride?: 'parallel' | 'debate') =>
+  sendRoundtable: (roomId: string, text: string, attachments: FileRef[] = [], modeOverride?: 'parallel' | 'debate') =>
     request<{ accepted: boolean }>(`/api/rooms/${roomId}/roundtable/send`, {
       method: 'POST',
-      body: JSON.stringify({ text, modeOverride }),
+      body: JSON.stringify({ text, modeOverride, attachments }),
     }),
+
+  uploadFile: async (roomId: string, file: File): Promise<FileRef> => {
+    const res = await fetch(`/api/rooms/${roomId}/files?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    if (!res.ok) throw new Error(`上传失败：${file.name}`);
+    return ((await res.json()) as { file: FileRef }).file;
+  },
 
   synthesizeRoundtable: (roomId: string) =>
     request<{ accepted: boolean }>(`/api/rooms/${roomId}/roundtable/synthesize`, {
